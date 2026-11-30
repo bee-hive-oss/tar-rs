@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--version"
+  ],
+  "expect_exit": 0,
+  "stdout_contains": [
+    "tar (GNU tar) 1.35",
+    "John Gilmore"
+  ]
+}

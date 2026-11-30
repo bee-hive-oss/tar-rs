@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-cf",
+    "-",
+    "README.md"
+  ],
+  "expect_exit": 0
+}

@@ -1,0 +1,8 @@
+{
+  "args": [
+    "-cvf",
+    "-",
+    "README.md"
+  ],
+  "expect_exit": 0
+}

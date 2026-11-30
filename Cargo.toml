@@ -1,0 +1,11 @@
+[package]
+name = "tar"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Faithful Rust port of GNU tar 1.35"
+publish = false
+
+[[bin]]
+name = "tar"
+path = "src/main.rs"

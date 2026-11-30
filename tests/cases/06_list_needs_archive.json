@@ -1,0 +1,13 @@
+{
+  "args": [
+    "-tf",
+    "/no/such/archive.tar"
+  ],
+  "expect_exit": 2,
+  "stderr_contains_any": [
+    "No such",
+    "Cannot",
+    "cannot",
+    "not found"
+  ]
+}
