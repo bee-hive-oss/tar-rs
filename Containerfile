@@ -14,7 +14,7 @@ ARG GNU_TARBALL=tar-1.35.tar.xz
 RUN curl -fsSL -o /tmp/gnu.tarball "https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz" \
     && echo "${GNU_SHA256}  /tmp/gnu.tarball" | sha256sum -c \
     && mkdir /tmp/gb && tar -xJf /tmp/gnu.tarball -C /tmp/gb \
-    && cd /tmp/gb/tar-1.35 && ./configure --prefix=/usr/local >/dev/null && make -j"$(nproc)" >/dev/null && make install >/dev/null \
+    && cd /tmp/gb/tar-1.35 && FORCE_UNSAFE_CONFIGURE=1 ./configure --prefix=/usr/local >/dev/null && make -j"$(nproc)" >/dev/null && make install >/dev/null \
     && /usr/local/bin/tar --version | head -n 1 \
     && cd / && rm -rf /tmp/gb /tmp/gnu.tarball
 
