@@ -1,5 +1,12 @@
 # tar-rs
 
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+[![1/244](https://img.shields.io/badge/official_suite-1%2F244-yellow)](SCOREBOARD.md)
+
+Part of [Bee Hive OSS](https://beehive-oss.pages.dev).
+
+tar-rs is a faithful Rust port of GNU tar 1.35. The current official-suite score is 1/244. The full history is in [SCOREBOARD.md](SCOREBOARD.md).
+
 A faithful Rust port of [GNU tar](https://www.gnu.org/software/tar/) 1.35.
 The program is meant to match GNU tar: the same messages, exit codes, and
 files written. It does not add features beyond that port.
