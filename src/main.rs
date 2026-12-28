@@ -1,12 +1,18 @@
 //! Faithful Rust port of GNU tar 1.35.
 //!
-//! This stub handles `--help` and `--version` only. Later commits fill in
-//! option parsing and the rest of the tool.
+//! --help and --version match GNU tar 1.35. Archive listing and extraction
+//! read records with checked lengths, so a short read is clipped to the bytes
+//! actually received and never indexes past the record buffer.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+const BLOCK: usize = 512;
+const DEFAULT_BLOCKING_FACTOR: usize = 20;
 
 fn program_name() -> String {
-    std::env::args()
-        .next()
-        .unwrap_or_else(|| "tar".to_string())
+    std::env::args().next().unwrap_or_else(|| "tar".to_string())
 }
 
 fn version_text() -> &'static str {
@@ -28,12 +34,15 @@ fn main() {
         print!("{}", version_text());
         return;
     }
-    // Not yet a full implementation. Exit 2 so the official suite records a
-    // failure rather than a false pass.
     let name = std::path::Path::new(&prog)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("tar");
+    if let Some(code) = run_archive_if_requested(&args, name) {
+        std::process::exit(code);
+    }
+    // Not yet a full implementation. Exit 2 so the official suite records a
+    // failure rather than a false pass.
     if args.len() > 1 {
         eprintln!("{name}: Try '{name} --help' for more information.");
         std::process::exit(2);
@@ -41,9 +50,1228 @@ fn main() {
     std::process::exit(2);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    List,
+    Extract,
+}
+
+#[derive(Debug)]
+struct ArchiveRequest {
+    mode: Mode,
+    archive: String,
+    blocking_factor: usize,
+}
+
+fn run_archive_if_requested(args: &[String], name: &str) -> Option<i32> {
+    if let Some(req) = parse_create_or_delete(args) {
+        return Some(run_create_or_delete(&req, name));
+    }
+    let req = parse_archive_args(args)?;
+    Some(run_archive(&req, name, Path::new(".")))
+}
+
+fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
+    let mut mode: Option<Mode> = None;
+    let mut archive: Option<String> = None;
+    let mut blocking_factor = DEFAULT_BLOCKING_FACTOR;
+    let mut i = 1;
+    let mut saw_archive_op = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--list" || arg == "-t" || arg == "--get" {
+            mode = Some(Mode::List);
+            saw_archive_op = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--extract" || arg == "-x" {
+            mode = Some(Mode::Extract);
+            saw_archive_op = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--file" || arg == "-f" {
+            i += 1;
+            archive = args.get(i).cloned();
+            i += 1;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("--file=") {
+            archive = Some(path.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("-f")
+            && !path.is_empty()
+        {
+            archive = Some(path.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--blocking-factor=") {
+            if let Ok(n) = rest.parse::<usize>()
+                && n > 0
+            {
+                blocking_factor = n;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let cluster = &arg[1..];
+            let mut chars = cluster.chars().peekable();
+            let mut consumed_cluster = true;
+            let mut local_mode = mode;
+            let mut local_archive = archive.clone();
+            let mut saw_f = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    't' => {
+                        local_mode = Some(Mode::List);
+                        saw_archive_op = true;
+                    }
+                    'x' => {
+                        local_mode = Some(Mode::Extract);
+                        saw_archive_op = true;
+                    }
+                    'v' => {}
+                    'f' => {
+                        saw_f = true;
+                        let rest: String = chars.collect();
+                        if rest.is_empty() {
+                            i += 1;
+                            local_archive = args.get(i).cloned();
+                        } else {
+                            local_archive = Some(rest);
+                        }
+                        break;
+                    }
+                    _ => {
+                        consumed_cluster = false;
+                        break;
+                    }
+                }
+            }
+            if consumed_cluster && (saw_archive_op || saw_f || local_mode.is_some()) {
+                mode = local_mode;
+                archive = local_archive;
+                i += 1;
+                continue;
+            }
+        }
+        if saw_archive_op && archive.is_none() && !arg.starts_with('-') {
+            archive = Some(arg.clone());
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    let mode = mode?;
+    let archive = archive?;
+    Some(ArchiveRequest {
+        mode,
+        archive,
+        blocking_factor,
+    })
+}
+
+fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
+    let mut file = match File::open(&req.archive) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{name}: {}: Cannot open: {}", req.archive, io_message(&e));
+            eprintln!("{name}: Error is not recoverable: exiting now");
+            return 2;
+        }
+    };
+    match read_archive(&mut file, req.blocking_factor) {
+        Ok(members) => {
+            for member in &members {
+                match req.mode {
+                    Mode::List => {
+                        println!("{}", member.name);
+                    }
+                    Mode::Extract => {
+                        if let Err(msg) = extract_archive_member(dest, member) {
+                            eprintln!("{name}: {msg}");
+                            return 2;
+                        }
+                    }
+                }
+            }
+            0
+        }
+        Err(msg) => {
+            eprintln!("{name}: {msg}");
+            eprintln!("{name}: Error is not recoverable: exiting now");
+            2
+        }
+    }
+}
+
+fn io_message(err: &io::Error) -> String {
+    let raw = err.to_string();
+    if let Some(idx) = raw.find(" (os error ") {
+        raw[..idx].to_string()
+    } else {
+        raw
+    }
+}
+
+#[derive(Debug)]
+struct Member {
+    name: String,
+    data: Vec<u8>,
+    directory: bool,
+}
+
+/// Read an archive in records of blocking_factor * 512 bytes.
+///
+/// A read that returns fewer bytes than the record size is clipped to the
+/// bytes actually received. Header views are 512-byte slices taken from that
+/// clipped prefix, so no index is formed past the bytes read.
+fn read_archive(reader: &mut dyn Read, blocking_factor: usize) -> Result<Vec<Member>, String> {
+    let factor = blocking_factor.max(1);
+    let record_size = BLOCK
+        .checked_mul(factor)
+        .ok_or_else(|| "blocking factor is too large".to_string())?;
+    let mut record = vec![0u8; record_size];
+    let mut members = Vec::new();
+    let mut state = ReadState::Header;
+    let mut zero_blocks = 0usize;
+    let mut saw_end = false;
+    let mut pending_name: Option<String> = None;
+
+    loop {
+        let n = read_record(reader, &mut record)?;
+        if n == 0 {
+            break;
+        }
+        // Clip to the bytes actually received. n is never larger than the buffer.
+        let received = record
+            .get(..n)
+            .ok_or_else(|| "short read exceeded the record buffer".to_string())?;
+        if received.len() % BLOCK != 0 {
+            return Err("Unexpected EOF in archive".to_string());
+        }
+        for block in received.as_chunks::<BLOCK>().0 {
+            step_block(
+                block,
+                &mut state,
+                &mut members,
+                &mut zero_blocks,
+                &mut saw_end,
+                &mut pending_name,
+            )?;
+        }
+        if n < record_size {
+            continue;
+        }
+    }
+
+    match state {
+        ReadState::Data { remaining, .. } if remaining > 0 => {
+            Err("Unexpected EOF in archive".to_string())
+        }
+        _ => Ok(members),
+    }
+}
+
+fn read_record(reader: &mut dyn Read, record: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0usize;
+    while filled < record.len() {
+        let slot = record
+            .get_mut(filled..)
+            .ok_or_else(|| "record cursor exceeded the record buffer".to_string())?;
+        match reader.read(slot) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled = filled
+                    .checked_add(n)
+                    .ok_or_else(|| "short read length overflow".to_string())?;
+                if filled > record.len() {
+                    return Err("short read exceeded the record buffer".to_string());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Read error: {}", io_message(&e))),
+        }
+    }
+    Ok(filled)
+}
+
+enum ReadState {
+    Header,
+    Data {
+        remaining: usize,
+        data: Vec<u8>,
+        name: String,
+        directory: bool,
+        size: usize,
+    },
+    LongName {
+        remaining: usize,
+        data: Vec<u8>,
+        size: usize,
+    },
+}
+
+fn step_block(
+    block: &[u8],
+    state: &mut ReadState,
+    members: &mut Vec<Member>,
+    zero_blocks: &mut usize,
+    saw_end: &mut bool,
+    pending_name: &mut Option<String>,
+) -> Result<(), String> {
+    if block.len() != BLOCK {
+        return Err("archive block is not 512 bytes".to_string());
+    }
+    match state {
+        ReadState::Header => {
+            if block.iter().all(|b| *b == 0) {
+                *zero_blocks += 1;
+                if *zero_blocks >= 1 {
+                    *saw_end = true;
+                }
+                return Ok(());
+            }
+            *zero_blocks = 0;
+            let header = parse_header(block)?;
+            let typeflag = block.get(156).copied().unwrap_or(b'0');
+            if typeflag == b'L' {
+                *state = ReadState::LongName {
+                    remaining: padded_size(header.size)?,
+                    data: Vec::new(),
+                    size: header.size,
+                };
+                return Ok(());
+            }
+            let name = pending_name.take().unwrap_or(header.name);
+            if header.size == 0 || header.directory {
+                members.push(Member {
+                    name,
+                    data: Vec::new(),
+                    directory: header.directory,
+                });
+                return Ok(());
+            }
+            *state = ReadState::Data {
+                remaining: padded_size(header.size)?,
+                data: Vec::new(),
+                name,
+                directory: header.directory,
+                size: header.size,
+            };
+            Ok(())
+        }
+        ReadState::Data {
+            remaining,
+            data,
+            name,
+            directory,
+            size,
+        } => {
+            let take = (*remaining).min(BLOCK);
+            let piece = block
+                .get(..take)
+                .ok_or_else(|| "archive block is shorter than expected".to_string())?;
+            data.extend_from_slice(piece);
+            *remaining -= take;
+            if *remaining == 0 {
+                data.truncate(*size);
+                members.push(Member {
+                    name: name.clone(),
+                    data: std::mem::take(data),
+                    directory: *directory,
+                });
+                *state = ReadState::Header;
+            }
+            Ok(())
+        }
+        ReadState::LongName {
+            remaining,
+            data,
+            size,
+        } => {
+            let take = (*remaining).min(BLOCK);
+            let piece = block
+                .get(..take)
+                .ok_or_else(|| "archive block is shorter than expected".to_string())?;
+            data.extend_from_slice(piece);
+            *remaining -= take;
+            if *remaining == 0 {
+                data.truncate(*size);
+                let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+                *pending_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
+                *state = ReadState::Header;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn padded_size(size: usize) -> Result<usize, String> {
+    let rem = size % BLOCK;
+    if rem == 0 {
+        Ok(size)
+    } else {
+        size.checked_add(BLOCK - rem)
+            .ok_or_else(|| "archive member size overflow".to_string())
+    }
+}
+
+struct Header {
+    name: String,
+    size: usize,
+    directory: bool,
+}
+
+fn parse_header(block: &[u8]) -> Result<Header, String> {
+    if block.len() != BLOCK {
+        return Err("archive header is not 512 bytes".to_string());
+    }
+    let stored = parse_octal(block.get(148..156).unwrap_or(&[]))?;
+    let sum: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                b' ' as u32
+            } else {
+                *b as u32
+            }
+        })
+        .sum();
+    if stored != sum as usize {
+        return Err("bad header checksum".to_string());
+    }
+    let name = field_string(block.get(..100).unwrap_or(&[]));
+    let prefix = field_string(block.get(345..500).unwrap_or(&[]));
+    let full = if prefix.is_empty() {
+        name
+    } else {
+        format!("{prefix}/{name}")
+    };
+    let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
+    let typeflag = block.get(156).copied().unwrap_or(b'0');
+    let directory = typeflag == b'5' || full.ends_with('/');
+    Ok(Header {
+        name: full,
+        size,
+        directory,
+    })
+}
+
+fn field_string(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end])
+        .trim_end()
+        .to_string()
+}
+
+fn parse_octal(bytes: &[u8]) -> Result<usize, String> {
+    let text = bytes
+        .iter()
+        .copied()
+        .filter(|b| *b != 0 && *b != b' ')
+        .map(|b| b as char)
+        .collect::<String>();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(&text, 8).map_err(|_| "invalid octal field in archive header".to_string())
+}
+
+fn proc_child(dir: &File, name: &std::ffi::OsStr) -> PathBuf {
+    use std::os::unix::io::AsRawFd;
+    let mut path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    path.push(name);
+    path
+}
+
+fn open_dir_path(path: &Path) -> Result<File, String> {
+    File::open(path).map_err(|e| format!("{}: {}", path.display(), io_message(&e)))
+}
+
+fn descend_dirs(start: &File, components: &[std::ffi::OsString], create: bool) -> Result<File, String> {
+    let mut current = start
+        .try_clone()
+        .map_err(|e| format!("clone directory: {}", io_message(&e)))?;
+    for component in components {
+        let child = proc_child(&current, component);
+        if create {
+            match fs::create_dir(&child) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {}", component.to_string_lossy(), io_message(&e))),
+            }
+        }
+        current = File::open(&child)
+            .map_err(|e| format!("{}: {}", component.to_string_lossy(), io_message(&e)))?;
+    }
+    Ok(current)
+}
+
+fn path_components(path: &Path) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::new();
+    for comp in path.components() {
+        if let Component::Normal(part) = comp {
+            out.push(part.to_os_string());
+        }
+    }
+    out
+}
+
+fn extract_archive_member(dest: &Path, member: &Member) -> Result<(), String> {
+    let rel = safe_relative(&member.name)?;
+    let components = path_components(&rel);
+    if components.is_empty() {
+        return Err("empty member name".to_string());
+    }
+    let root = open_dir_path(dest)?;
+    let (dirs, last) = components.split_at(components.len() - 1);
+    let parent = descend_dirs(&root, dirs, true)?;
+    let target = proc_child(&parent, &last[0]);
+    if member.directory {
+        match fs::create_dir(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!("{}: {}", member.name, io_message(&e)));
+            }
+        }
+        return Ok(());
+    }
+    let mut file =
+        File::create(&target).map_err(|e| format!("{}: {}", member.name, io_message(&e)))?;
+    file.write_all(&member.data)
+        .map_err(|e| format!("{}: {}", member.name, io_message(&e)))?;
+    Ok(())
+}
+
+fn safe_relative(name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(name);
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::RootDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "{name}: refusing to extract outside the destination"
+                ));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err("empty member name".to_string());
+    }
+    Ok(out)
+}
+
+#[derive(Debug)]
+struct CreateDeleteRequest {
+    delete: bool,
+    archive: String,
+    sparse: bool,
+    files: Vec<String>,
+}
+
+fn parse_create_or_delete(args: &[String]) -> Option<CreateDeleteRequest> {
+    let mut create = false;
+    let mut delete = false;
+    let mut sparse = false;
+    let mut archive: Option<String> = None;
+    let mut files = Vec::new();
+    let mut i = 1;
+    let mut saw_op = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--create" || arg == "-c" {
+            create = true;
+            saw_op = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--delete" {
+            delete = true;
+            saw_op = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--sparse" || arg == "-S" {
+            sparse = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--hole-detection" {
+            i += 1;
+            let method = args.get(i)?;
+            if method != "raw" && method != "seek" {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(method) = arg.strip_prefix("--hole-detection=") {
+            if method != "raw" && method != "seek" {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--verbose" || arg == "-v" {
+            i += 1;
+            continue;
+        }
+        if arg == "--file" || arg == "-f" {
+            i += 1;
+            archive = Some(args.get(i)?.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("--file=") {
+            archive = Some(path.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(path) = arg.strip_prefix("-f")
+            && !path.is_empty()
+        {
+            archive = Some(path.to_string());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let cluster = &arg[1..];
+            let mut chars = cluster.chars().peekable();
+            let mut local_create = create;
+            let mut local_archive = archive.clone();
+            let mut ok = true;
+            let mut saw_f = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    'c' => {
+                        local_create = true;
+                        saw_op = true;
+                    }
+                    'v' => {}
+                    'S' => {
+                        sparse = true;
+                    }
+                    'f' => {
+                        saw_f = true;
+                        let rest: String = chars.collect();
+                        if rest.is_empty() {
+                            i += 1;
+                            local_archive = Some(args.get(i)?.clone());
+                        } else {
+                            local_archive = Some(rest);
+                        }
+                        break;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && (local_create || saw_f || delete) {
+                create = local_create;
+                archive = local_archive;
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        files.push(arg.clone());
+        i += 1;
+    }
+    if !saw_op || create == delete {
+        return None;
+    }
+    let archive = archive?;
+    Some(CreateDeleteRequest {
+        delete,
+        archive,
+        sparse,
+        files,
+    })
+}
+
+fn run_create_or_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
+    if req.delete {
+        run_delete(req, name)
+    } else {
+        run_create(req, name)
+    }
+}
+
+fn octal_bytes(value: u64, width: usize) -> Vec<u8> {
+    let mut text = format!("{value:o}");
+    while text.len() + 1 < width {
+        text.insert(0, '0');
+    }
+    let mut out = text.into_bytes();
+    out.push(0);
+    while out.len() < width {
+        out.push(0);
+    }
+    out.truncate(width);
+    out
+}
+
+fn write_octal(block: &mut [u8], start: usize, width: usize, value: u64) {
+    let field = octal_bytes(value, width);
+    block[start..start + width].copy_from_slice(&field);
+}
+
+fn finish_checksum(block: &mut [u8]) {
+    for b in &mut block[148..156] {
+        *b = b' ';
+    }
+    let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+    let text = format!("{sum:06o}");
+    let digits = if text.len() > 6 {
+        text[text.len() - 6..].to_string()
+    } else {
+        text
+    };
+    let mut field = digits.into_bytes();
+    field.push(0);
+    field.push(b' ');
+    block[148..156].copy_from_slice(&field);
+}
+
+fn put_name(block: &mut [u8], name: &str) {
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(100);
+    block[..n].copy_from_slice(&bytes[..n]);
+}
+
+struct FileMeta {
+    mode: u64,
+    uid: u64,
+    gid: u64,
+    mtime: u64,
+}
+
+fn base_header(name: &str, meta: &FileMeta, size: u64, typeflag: u8, oldgnu: bool) -> [u8; BLOCK] {
+    let mut block = [0u8; BLOCK];
+    put_name(&mut block, name);
+    write_octal(&mut block, 100, 8, meta.mode);
+    write_octal(&mut block, 108, 8, meta.uid);
+    write_octal(&mut block, 116, 8, meta.gid);
+    write_octal(&mut block, 124, 12, size);
+    write_octal(&mut block, 136, 12, meta.mtime);
+    block[156] = typeflag;
+    if oldgnu {
+        block[257..265].copy_from_slice(b"ustar  \0");
+    } else {
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+    }
+    finish_checksum(&mut block);
+    block
+}
+
+fn pad_block(out: &mut Vec<u8>, len: usize) {
+    let pad = (BLOCK - (len % BLOCK)) % BLOCK;
+    out.extend(std::iter::repeat_n(0u8, pad));
+}
+
+fn append_long_name(out: &mut Vec<u8>, name: &str, meta: &FileMeta) {
+    let mut payload = name.as_bytes().to_vec();
+    payload.push(0);
+    let header = base_header("././@LongLink", meta, payload.len() as u64, b'L', true);
+    out.extend_from_slice(&header);
+    let len = payload.len();
+    out.extend_from_slice(&payload);
+    pad_block(out, len);
+}
+
+fn stored_name(path: &str) -> String {
+    path.trim_start_matches("./").to_string()
+}
+
+fn sparse_segments(data: &[u8]) -> Vec<(usize, usize)> {
+    let mut segments = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        while i < data.len() && data[i] == 0 {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let start = i;
+        let mut end = i;
+        while i < data.len() {
+            while i < data.len() && data[i] != 0 {
+                i += 1;
+            }
+            end = i;
+            let hole_start = i;
+            while i < data.len() && data[i] == 0 {
+                i += 1;
+            }
+            let hole_len = i - hole_start;
+            if hole_len >= BLOCK || i >= data.len() {
+                break;
+            }
+            end = i;
+        }
+        if end > start {
+            segments.push((start, end - start));
+        }
+    }
+    segments
+}
+
+fn is_sparse_worthy(data: &[u8], segments: &[(usize, usize)]) -> bool {
+    let stored: usize = segments.iter().map(|(_, n)| *n).sum();
+    stored < data.len()
+}
+
+fn write_sparse_map_entry(
+    block: &mut [u8],
+    index: usize,
+    base: usize,
+    offset: usize,
+    numbytes: usize,
+) {
+    let at = base + index * 24;
+    write_octal(block, at, 12, offset as u64);
+    write_octal(block, at + 12, 12, numbytes as u64);
+}
+
+fn append_sparse_file(
+    out: &mut Vec<u8>,
+    name: &str,
+    meta: &FileMeta,
+    data: &[u8],
+    segments: &[(usize, usize)],
+) {
+    let stored: usize = segments.iter().map(|(_, n)| *n).sum();
+    if name.len() > 100 {
+        append_long_name(out, name, meta);
+    }
+    let mut header = base_header(name, meta, stored as u64, b'S', true);
+    let in_header = segments.len().min(4);
+    for (i, (off, len)) in segments.iter().take(in_header).enumerate() {
+        write_sparse_map_entry(&mut header, i, 386, *off, *len);
+    }
+    let mut rest = if segments.len() > 4 {
+        segments[4..].to_vec()
+    } else {
+        Vec::new()
+    };
+    header[482] = u8::from(!rest.is_empty());
+    write_octal(&mut header, 483, 12, data.len() as u64);
+    finish_checksum(&mut header);
+    out.extend_from_slice(&header);
+    while !rest.is_empty() {
+        let mut ext = [0u8; BLOCK];
+        let take = rest.len().min(21);
+        for (i, (off, len)) in rest.iter().take(take).enumerate() {
+            write_sparse_map_entry(&mut ext, i, 0, *off, *len);
+        }
+        let remaining = rest.len() - take;
+        ext[504] = u8::from(remaining > 0);
+        out.extend_from_slice(&ext);
+        rest.drain(..take);
+    }
+    let mut payload = Vec::new();
+    for (off, len) in segments {
+        payload.extend_from_slice(&data[*off..*off + *len]);
+    }
+    let plen = payload.len();
+    out.extend_from_slice(&payload);
+    pad_block(out, plen);
+}
+
+fn append_regular(out: &mut Vec<u8>, name: &str, meta: &FileMeta, data: &[u8], directory: bool) {
+    if name.len() > 100 {
+        append_long_name(out, name, meta);
+    }
+    let typeflag = if directory { b'5' } else { b'0' };
+    let size = if directory { 0 } else { data.len() as u64 };
+    let header = base_header(name, meta, size, typeflag, false);
+    out.extend_from_slice(&header);
+    if !directory {
+        out.extend_from_slice(data);
+        pad_block(out, data.len());
+    }
+}
+
+fn open_logical_parent(path: &str) -> Result<(File, std::ffi::OsString, String), String> {
+    let p = Path::new(path);
+    let mut comps = Vec::new();
+    let mut absolute = false;
+    for comp in p.components() {
+        match comp {
+            Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::Normal(part) => comps.push(part.to_os_string()),
+            Component::ParentDir => comps.push(part_parent()),
+            Component::Prefix(_) => {
+                return Err(format!("{path}: unsupported path prefix"));
+            }
+        }
+    }
+    if comps.is_empty() {
+        return Err(format!("{path}: empty path"));
+    }
+    let last = comps.pop().unwrap_or_default();
+    let start = if absolute {
+        open_dir_path(Path::new("/"))?
+    } else {
+        open_dir_path(Path::new("."))?
+    };
+    let parent = descend_dirs(&start, &comps, false)?;
+    Ok((parent, last, stored_name(path)))
+}
+
+fn part_parent() -> std::ffi::OsString {
+    std::ffi::OsString::from("..")
+}
+
+fn metadata_from_open(file: &File, label: &str) -> Result<(FileMeta, fs::Metadata), String> {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{label}: {}", io_message(&e)))?;
+    use std::os::unix::fs::MetadataExt;
+    let mtime = meta.mtime().max(0) as u64;
+    Ok((
+        FileMeta {
+            mode: u64::from(meta.mode() & 0o7777),
+            uid: u64::from(meta.uid()),
+            gid: u64::from(meta.gid()),
+            mtime,
+        },
+        meta,
+    ))
+}
+
+fn collect_from_dir(
+    dir: &File,
+    logical: &str,
+    out_dirs: &mut Vec<(String, FileMeta, bool, Vec<u8>)>,
+) -> Result<(), String> {
+    let list_path = {
+        use std::os::unix::io::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    };
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(&list_path).map_err(|e| format!("{logical}: {}", io_message(&e)))?;
+    for ent in rd {
+        let ent = ent.map_err(|e| format!("{logical}: {}", io_message(&e)))?;
+        entries.push(ent.file_name());
+    }
+    entries.sort();
+    for name in entries {
+        let child = proc_child(dir, &name);
+        let child_logical = format!("{}/{}", logical.trim_end_matches('/'), name.to_string_lossy());
+        let opened = File::open(&child).map_err(|e| format!("{child_logical}: {}", io_message(&e)))?;
+        let (meta, md) = metadata_from_open(&opened, &child_logical)?;
+        if md.is_dir() {
+            out_dirs.push((child_logical.clone(), meta, true, Vec::new()));
+            collect_from_dir(&opened, &child_logical, out_dirs)?;
+        } else if md.is_file() {
+            let mut data = Vec::new();
+            let mut reader = opened;
+            reader
+                .read_to_end(&mut data)
+                .map_err(|e| format!("{child_logical}: {}", io_message(&e)))?;
+            out_dirs.push((child_logical, meta, false, data));
+        }
+    }
+    Ok(())
+}
+
+fn append_collected(
+    out: &mut Vec<u8>,
+    name: &str,
+    meta: &FileMeta,
+    directory: bool,
+    data: &[u8],
+    sparse: bool,
+) {
+    if directory {
+        let dir_name = if name.ends_with('/') {
+            name.to_string()
+        } else {
+            format!("{name}/")
+        };
+        append_regular(out, &dir_name, meta, &[], true);
+        return;
+    }
+    if sparse {
+        let segments = sparse_segments(data);
+        if is_sparse_worthy(data, &segments) {
+            append_sparse_file(out, name, meta, data, &segments);
+            return;
+        }
+    }
+    append_regular(out, name, meta, data, false);
+}
+
+fn append_operand(out: &mut Vec<u8>, path: &str, sparse: bool) -> Result<(), String> {
+    let (parent, last, logical) = open_logical_parent(path)?;
+    let child = proc_child(&parent, &last);
+    let opened = File::open(&child).map_err(|e| format!("{path}: {}", io_message(&e)))?;
+    let (meta, md) = metadata_from_open(&opened, path)?;
+    let mut items = Vec::new();
+    if md.is_dir() {
+        items.push((logical.clone(), meta, true, Vec::new()));
+        collect_from_dir(&opened, &logical, &mut items)?;
+    } else if md.is_file() {
+        let mut data = Vec::new();
+        let mut reader = opened;
+        reader
+            .read_to_end(&mut data)
+            .map_err(|e| format!("{path}: {}", io_message(&e)))?;
+        items.push((logical, meta, false, data));
+    } else {
+        return Err(format!("{path}: not a regular file"));
+    }
+    for (name, meta, directory, data) in &items {
+        append_collected(out, name, meta, *directory, data, sparse);
+    }
+    Ok(())
+}
+
+fn finish_archive(out: &mut Vec<u8>) {
+    out.extend(std::iter::repeat_n(0u8, BLOCK * 2));
+    let record = BLOCK * DEFAULT_BLOCKING_FACTOR;
+    let pad = (record - (out.len() % record)) % record;
+    out.extend(std::iter::repeat_n(0u8, pad));
+}
+
+fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
+    if req.files.is_empty() {
+        eprintln!("{name}: Cowardly refusing to create an empty archive");
+        eprintln!("{name}: Error is not recoverable: exiting now");
+        return 2;
+    }
+    let mut out = Vec::new();
+    for file in &req.files {
+        if let Err(msg) = append_operand(&mut out, file, req.sparse) {
+            eprintln!("{name}: {msg}");
+            eprintln!("{name}: Error is not recoverable: exiting now");
+            return 2;
+        }
+    }
+    finish_archive(&mut out);
+    let write_result = if req.archive == "-" {
+        io::stdout().write_all(&out)
+    } else {
+        fs::write(&req.archive, &out)
+    };
+    if let Err(e) = write_result {
+        eprintln!("{name}: {}: {}", req.archive, io_message(&e));
+        return 2;
+    }
+    0
+}
+
+fn checksum_ok(block: &[u8]) -> bool {
+    if block.len() != BLOCK {
+        return false;
+    }
+    let stored = match parse_octal(block.get(148..156).unwrap_or(&[])) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let sum: u32 = block
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                u32::from(b' ')
+            } else {
+                u32::from(*b)
+            }
+        })
+        .sum();
+    stored == sum as usize
+}
+
+fn header_name(block: &[u8]) -> String {
+    let name = field_string(block.get(..100).unwrap_or(&[]));
+    let magic = block.get(257..263).unwrap_or(&[]);
+    let prefix = field_string(block.get(345..500).unwrap_or(&[]));
+    if prefix.is_empty() || magic == b"ustar " {
+        name
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+struct RawMember {
+    name: String,
+    start: usize,
+    end: usize,
+    global: bool,
+}
+
+fn next_block(data: &[u8], offset: usize) -> Result<&[u8], String> {
+    let end = offset
+        .checked_add(BLOCK)
+        .ok_or_else(|| "archive offset overflow".to_string())?;
+    data.get(offset..end)
+        .ok_or_else(|| "Unexpected EOF in archive".to_string())
+}
+
+fn skip_payload(offset: usize, size: usize, data_len: usize) -> Result<usize, String> {
+    let padded = padded_size(size)?;
+    let end = offset
+        .checked_add(padded)
+        .ok_or_else(|| "archive member size overflow".to_string())?;
+    if end > data_len {
+        return Err("Unexpected EOF in archive".to_string());
+    }
+    Ok(end)
+}
+
+fn scan_raw_members(data: &[u8]) -> Result<Vec<RawMember>, String> {
+    let mut members = Vec::new();
+    let mut offset = 0usize;
+    let mut pending_name: Option<String> = None;
+    let mut group_start: Option<usize> = None;
+    while offset + BLOCK <= data.len() {
+        let block = next_block(data, offset)?;
+        if block.iter().all(|b| *b == 0) {
+            break;
+        }
+        if !checksum_ok(block) {
+            return Err("Deleting non-header from archive".to_string());
+        }
+        if group_start.is_none() {
+            group_start = Some(offset);
+        }
+        let typeflag = block.get(156).copied().unwrap_or(b'0');
+        let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
+        let this_name = header_name(block);
+        offset += BLOCK;
+        if typeflag == b'L' || typeflag == b'K' {
+            let payload_end = skip_payload(offset, size, data.len())?;
+            if typeflag == b'L' {
+                let payload = data
+                    .get(offset..offset.saturating_add(size))
+                    .ok_or_else(|| "Unexpected EOF in archive".to_string())?;
+                let end = payload.iter().position(|b| *b == 0).unwrap_or(payload.len());
+                pending_name = Some(String::from_utf8_lossy(&payload[..end]).into_owned());
+            }
+            offset = payload_end;
+            continue;
+        }
+        if typeflag == b'x' || typeflag == b'g' {
+            let payload_end = skip_payload(offset, size, data.len())?;
+            offset = payload_end;
+            if typeflag == b'g' {
+                members.push(RawMember {
+                    name: this_name,
+                    start: group_start.unwrap_or(offset),
+                    end: offset,
+                    global: true,
+                });
+                group_start = None;
+            }
+            continue;
+        }
+        let name = pending_name.take().unwrap_or(this_name);
+        if typeflag == b'S' {
+            let mut extended = block.get(482).copied().unwrap_or(0) != 0;
+            while extended {
+                let ext = next_block(data, offset)?;
+                extended = ext.get(504).copied().unwrap_or(0) != 0;
+                offset += BLOCK;
+            }
+        }
+        offset = skip_payload(offset, size, data.len())?;
+        members.push(RawMember {
+            name,
+            start: group_start.unwrap_or(0),
+            end: offset,
+            global: false,
+        });
+        group_start = None;
+    }
+    Ok(members)
+}
+
+fn names_match(member: &str, wanted: &str) -> bool {
+    let a = member.trim_end_matches('/').trim_start_matches("./");
+    let b = wanted.trim_end_matches('/').trim_start_matches("./");
+    a == b
+}
+
+fn run_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
+    if req.archive == "-" {
+        eprintln!("{name}: Cannot delete from stdin");
+        return 2;
+    }
+    let data = match fs::read(&req.archive) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{name}: {}: Cannot open: {}", req.archive, io_message(&e));
+            eprintln!("{name}: Error is not recoverable: exiting now");
+            return 2;
+        }
+    };
+    let members = match scan_raw_members(&data) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("{name}: {msg}");
+            eprintln!("{name}: Error is not recoverable: exiting now");
+            return 2;
+        }
+    };
+    let mut missing = false;
+    for wanted in &req.files {
+        if !members
+            .iter()
+            .any(|m| !m.global && names_match(&m.name, wanted))
+        {
+            eprintln!("{name}: {wanted}: Not found in archive");
+            missing = true;
+        }
+    }
+    let mut out = Vec::new();
+    for member in &members {
+        let drop = !member.global
+            && req
+                .files
+                .iter()
+                .any(|wanted| names_match(&member.name, wanted));
+        if drop {
+            continue;
+        }
+        if let Some(chunk) = data.get(member.start..member.end) {
+            out.extend_from_slice(chunk);
+        }
+    }
+    finish_archive(&mut out);
+    if let Err(e) = fs::write(&req.archive, &out) {
+        eprintln!("{name}: {}: {}", req.archive, io_message(&e));
+        return 2;
+    }
+    if missing { 2 } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn version_matches_tar_1_35() {
@@ -57,5 +1285,247 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--create"));
         assert!(body.contains("bug-tar@gnu.org"));
+    }
+
+    fn temp_dir() -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("tar-rs-short-{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn octal_field(value: usize, width: usize) -> Vec<u8> {
+        let mut text = format!("{value:o}");
+        while text.len() + 1 < width {
+            text.insert(0, '0');
+        }
+        let mut out = text.into_bytes();
+        out.push(0);
+        while out.len() < width {
+            out.push(0);
+        }
+        out.truncate(width);
+        out
+    }
+
+    fn header(name: &str, data_len: usize, typeflag: u8) -> [u8; BLOCK] {
+        let mut block = [0u8; BLOCK];
+        let name_bytes = name.as_bytes();
+        block[..name_bytes.len()].copy_from_slice(name_bytes);
+        block[100..108].copy_from_slice(&octal_field(0o644, 8));
+        block[108..116].copy_from_slice(&octal_field(0, 8));
+        block[116..124].copy_from_slice(&octal_field(0, 8));
+        block[124..136].copy_from_slice(&octal_field(data_len, 12));
+        block[136..148].copy_from_slice(&octal_field(0, 12));
+        block[156] = typeflag;
+        block[257..263].copy_from_slice(b"ustar\0");
+        block[263..265].copy_from_slice(b"00");
+        for b in &mut block[148..156] {
+            *b = b' ';
+        }
+        let sum: u32 = block.iter().map(|b| *b as u32).sum();
+        let chk = octal_field(sum as usize, 8);
+        block[148..156].copy_from_slice(&chk);
+        block
+    }
+
+    fn append_member(archive: &mut Vec<u8>, name: &str, data: &[u8]) {
+        archive.extend_from_slice(&header(name, data.len(), b'0'));
+        archive.extend_from_slice(data);
+        let pad = (BLOCK - (data.len() % BLOCK)) % BLOCK;
+        archive.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    fn well_formed_2560() -> Vec<u8> {
+        let mut archive = Vec::new();
+        append_member(&mut archive, "hello.txt", b"hello\n");
+        archive.extend(std::iter::repeat_n(0u8, BLOCK * 2));
+        assert!(archive.len() <= 2560);
+        archive.resize(2560, 0);
+        archive
+    }
+
+    #[test]
+    fn short_2560_byte_archive_lists_without_out_of_bounds_index() {
+        let archive = well_formed_2560();
+        assert_eq!(archive.len(), 2560);
+        let mut cursor = std::io::Cursor::new(archive);
+        let members = read_archive(&mut cursor, DEFAULT_BLOCKING_FACTOR).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "hello.txt");
+        assert_eq!(members[0].data, b"hello\n");
+    }
+
+    #[test]
+    fn short_2560_byte_archive_extracts_cleanly() {
+        let dir = temp_dir();
+        let archive_path = dir.join("short2560.tar");
+        fs::write(&archive_path, well_formed_2560()).unwrap();
+        let req = ArchiveRequest {
+            mode: Mode::Extract,
+            archive: archive_path.to_string_lossy().into_owned(),
+            blocking_factor: DEFAULT_BLOCKING_FACTOR,
+        };
+        let code = run_archive(&req, "tar", &dir);
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(dir.join("hello.txt")).unwrap(), b"hello\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_2560_byte_archive_errors_cleanly() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&header("big.txt", 4000, b'0'));
+        archive.extend(std::iter::repeat_n(b'x', 2560 - BLOCK));
+        assert_eq!(archive.len(), 2560);
+        let mut cursor = std::io::Cursor::new(archive);
+        let err = read_archive(&mut cursor, DEFAULT_BLOCKING_FACTOR).unwrap_err();
+        assert!(err.contains("Unexpected EOF"), "{err}");
+    }
+
+    #[test]
+    fn partial_block_does_not_index_past_received_bytes() {
+        let mut archive = well_formed_2560();
+        archive.truncate(600);
+        let mut cursor = std::io::Cursor::new(archive);
+        let err = read_archive(&mut cursor, DEFAULT_BLOCKING_FACTOR).unwrap_err();
+        assert!(err.contains("Unexpected EOF"), "{err}");
+    }
+
+    #[test]
+    fn parse_list_and_extract_options() {
+        let list = vec!["tar".to_string(), "-tf".to_string(), "a.tar".to_string()];
+        let parsed = parse_archive_args(&list).unwrap();
+        assert_eq!(parsed.mode, Mode::List);
+        assert_eq!(parsed.archive, "a.tar");
+        assert_eq!(parsed.blocking_factor, 20);
+
+        let extract = vec!["tar".to_string(), "-xf".to_string(), "a.tar".to_string()];
+        let parsed = parse_archive_args(&extract).unwrap();
+        assert_eq!(parsed.mode, Mode::Extract);
+
+        let stub = vec![
+            "tar".to_string(),
+            "--definitely-not-a-real-flag".to_string(),
+        ];
+        assert!(parse_archive_args(&stub).is_none());
+    }
+
+    #[test]
+    fn delete_removes_sparse_member_and_keeps_the_rest() {
+        let dir = temp_dir();
+        let sparse = dir.join("sparse.bin");
+        {
+            let mut file = File::create(&sparse).unwrap();
+            for i in 0..5u64 {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(i * 256 * 4096)).unwrap();
+                file.write_all(&vec![0x5a ^ (i as u8); 4096]).unwrap();
+            }
+        }
+        let keep = dir.join("keep.txt");
+        fs::write(&keep, b"keep\n").unwrap();
+        let archive = dir.join("sparse.tar");
+        let create = CreateDeleteRequest {
+            delete: false,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: true,
+            files: vec![
+                sparse.to_string_lossy().into_owned(),
+                keep.to_string_lossy().into_owned(),
+            ],
+        };
+        assert_eq!(run_create(&create, "tar"), 0);
+        let before = fs::read(&archive).unwrap();
+        assert_eq!(before[156], b'S');
+        assert_eq!(before[482], 1);
+
+        let parsed = parse_create_or_delete(&[
+            "tar".to_string(),
+            "--delete".to_string(),
+            "-f".to_string(),
+            archive.to_string_lossy().into_owned(),
+            sparse.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(parsed.delete);
+        assert_eq!(run_delete(&parsed, "tar"), 0);
+        let after = fs::read(&archive).unwrap();
+        let members = scan_raw_members(&after).unwrap();
+        assert!(members.iter().all(|m| !names_match(&m.name, &sparse.to_string_lossy())));
+        assert!(members.iter().any(|m| m.name.ends_with("keep.txt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn open_dir_for_test(path: &Path) -> File {
+        File::open(path).unwrap()
+    }
+
+    fn make_long_tree(base: &Path) -> (String, Vec<u8>) {
+        let root = open_dir_for_test(base);
+        let mut current = root;
+        let mut logical = base.to_string_lossy().into_owned();
+        for _ in 0..28 {
+            let name = "n".repeat(180);
+            let child = proc_child(&current, std::ffi::OsStr::new(&name));
+            fs::create_dir(&child).unwrap();
+            current = File::open(&child).unwrap();
+            logical.push('/');
+            logical.push_str(&name);
+        }
+        let file_path = proc_child(&current, std::ffi::OsStr::new("payload.txt"));
+        fs::write(&file_path, b"long-path\n").unwrap();
+        logical.push_str("/payload.txt");
+        assert!(logical.len() > 4096, "logical path length {}", logical.len());
+        (logical, b"long-path\n".to_vec())
+    }
+
+    fn read_long_file(path: &str) -> Vec<u8> {
+        let (parent, last, _) = open_logical_parent(path).unwrap();
+        let child = proc_child(&parent, &last);
+        fs::read(child).unwrap()
+    }
+
+    #[test]
+    fn long_path_beyond_path_max_creates_and_extracts() {
+        let dir = temp_dir();
+        let source = dir.join("src");
+        fs::create_dir(&source).unwrap();
+        let (logical, payload) = make_long_tree(&source);
+        let archive = dir.join("long.tar");
+        let create = CreateDeleteRequest {
+            delete: false,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: false,
+            files: vec![source.to_string_lossy().into_owned()],
+        };
+        assert_eq!(run_create(&create, "tar"), 0);
+
+        let bytes = fs::read(&archive).unwrap();
+        let mut cursor = std::io::Cursor::new(bytes);
+        let members = read_archive(&mut cursor, DEFAULT_BLOCKING_FACTOR).unwrap();
+        assert!(
+            members.iter().any(|m| m.name.len() > 4096 && m.data == payload),
+            "archive should contain the long member"
+        );
+
+        let dest = dir.join("out");
+        fs::create_dir(&dest).unwrap();
+        let req = ArchiveRequest {
+            mode: Mode::Extract,
+            archive: archive.to_string_lossy().into_owned(),
+            blocking_factor: DEFAULT_BLOCKING_FACTOR,
+        };
+        assert_eq!(run_archive(&req, "tar", &dest), 0);
+        let found = members
+            .iter()
+            .find(|m| m.name.len() > 4096 && m.data == payload)
+            .unwrap()
+            .name
+            .clone();
+        let extracted_file = dest.join(found.trim_start_matches('/'));
+        assert_eq!(read_long_file(&extracted_file.to_string_lossy()), payload);
+        let _ = logical;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
