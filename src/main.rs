@@ -5,14 +5,17 @@
 //! actually received and never indexes past the record buffer.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const BLOCK: usize = 512;
 const DEFAULT_BLOCKING_FACTOR: usize = 20;
 
 fn program_name() -> String {
-    std::env::args().next().unwrap_or_else(|| "tar".to_string())
+    std::env::args_os().next().map_or_else(
+        || "tar".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn version_text() -> &'static str {
@@ -23,16 +26,38 @@ fn help_text() -> &'static str {
     include_str!("help.txt")
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let prog = program_name();
-    if args.iter().any(|a| a == "--help") {
-        print!("{}", help_text());
-        return;
+/// True when `option` is given before a `--`. After it every argument is a file name.
+fn has_option(args: &[String], option: &str) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| a == option)
+}
+
+/// Print a text and return the exit status. `print!` would panic on a full
+/// device or a closed pipe.
+fn print_text(mut out: impl Write, text: &str) -> i32 {
+    if let Err(err) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        let reason = err.to_string();
+        let reason = reason.split(" (os error").next().unwrap_or_default();
+        eprintln!("tar: stdout: write error: {reason}");
+        return 2;
     }
-    if args.iter().any(|a| a == "--version") {
-        print!("{}", version_text());
-        return;
+    0
+}
+
+fn main() {
+    let Ok(args) = std::iter::once(program_name().into())
+        .chain(std::env::args_os().skip(1))
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<String>, _>>()
+    else {
+        eprintln!("tar: arguments that are not UTF-8 are not supported yet");
+        std::process::exit(2);
+    };
+    let prog = program_name();
+    if has_option(&args, "--help") {
+        std::process::exit(print_text(io::stdout(), help_text()));
+    }
+    if has_option(&args, "--version") {
+        std::process::exit(print_text(io::stdout(), version_text()));
     }
     let name = std::path::Path::new(&prog)
         .file_name()
@@ -82,15 +107,16 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
     let mut blocking_factor = DEFAULT_BLOCKING_FACTOR;
     let mut i = 1;
     let mut saw_archive_op = false;
+    let mut verbose = false;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--list" || arg == "-t" || arg == "--get" {
+        if arg == "--list" || arg == "-t" {
             mode = Some(Mode::List);
             saw_archive_op = true;
             i += 1;
             continue;
         }
-        if arg == "--extract" || arg == "-x" {
+        if arg == "--extract" || arg == "--get" || arg == "-x" {
             mode = Some(Mode::Extract);
             saw_archive_op = true;
             i += 1;
@@ -115,11 +141,8 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--blocking-factor=") {
-            if let Ok(n) = rest.parse::<usize>()
-                && n > 0
-            {
-                blocking_factor = n;
-            }
+            // A record is allocated in one piece: at most 2 GiB.
+            blocking_factor = rest.parse().ok().filter(|n| (1..=1 << 22).contains(n))?;
             i += 1;
             continue;
         }
@@ -140,7 +163,7 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
                         local_mode = Some(Mode::Extract);
                         saw_archive_op = true;
                     }
-                    'v' => {}
+                    'v' => verbose = true,
                     'f' => {
                         saw_f = true;
                         let rest: String = chars.collect();
@@ -165,14 +188,14 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
                 continue;
             }
         }
-        if saw_archive_op && archive.is_none() && !arg.starts_with('-') {
-            archive = Some(arg.clone());
-            i += 1;
-            continue;
-        }
+        // Naming single members is not supported yet.
         return None;
     }
     let mode = mode?;
+    if mode == Mode::List && verbose {
+        // The long listing does not exist yet.
+        return None;
+    }
     let archive = archive?;
     Some(ArchiveRequest {
         mode,
@@ -195,7 +218,10 @@ fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
             for member in &members {
                 match req.mode {
                     Mode::List => {
-                        println!("{}", member.name);
+                        if let Err(e) = writeln!(io::stdout(), "{}", member.name) {
+                            eprintln!("{name}: stdout: write error: {}", io_message(&e));
+                            return 2;
+                        }
                     }
                     Mode::Extract => {
                         if let Err(msg) = extract_archive_member(dest, member) {
@@ -1167,7 +1193,11 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
         }
     }
     finish_archive(&mut out);
-    let write_result = if req.archive == "-" {
+    let write_result = if req.archive == "-" && io::stdout().is_terminal() {
+        eprintln!("{name}: Refusing to write archive contents to terminal (missing -f option?)");
+        eprintln!("{name}: Error is not recoverable: exiting now");
+        return 2;
+    } else if req.archive == "-" {
         io::stdout().write_all(&out)
     } else {
         fs::write(&req.archive, &out)
@@ -1390,6 +1420,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tar-rs-short-{}-{n}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn options_end_at_two_dashes() {
+        let help = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            has_option(&args, "--help")
+        };
+        assert!(help("x -c --help"));
+        assert!(!help("x -c -- --help"));
+    }
+
+    #[test]
+    fn a_failed_write_is_an_exit_status() {
+        assert_eq!(print_text(Vec::new(), "text"), 0);
+        // A slice that is too short stands for a full device.
+        assert_eq!(print_text([0u8; 2].as_mut_slice(), "text"), 2);
     }
 
     fn octal_field(value: usize, width: usize) -> Vec<u8> {
@@ -1632,6 +1679,26 @@ mod tests {
             "--definitely-not-a-real-flag".to_string(),
         ];
         assert!(parse_archive_args(&stub).is_none());
+    }
+
+    #[test]
+    fn archive_options_do_what_they_say_or_are_refused() {
+        let parse = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            parse_archive_args(&args)
+        };
+        assert_eq!(parse("tar --get -f a.tar").unwrap().mode, Mode::Extract);
+        assert_eq!(parse("tar -xvf a.tar").unwrap().archive, "a.tar");
+        for line in [
+            "tar -t member -f a.tar",
+            "tar -x a.tar",
+            "tar -tvf a.tar",
+            "tar -tf a.tar --blocking-factor=abc",
+            "tar -tf a.tar --blocking-factor=0",
+            "tar -tf a.tar --blocking-factor=99999999999999",
+        ] {
+            assert!(parse(line).is_none(), "{line}");
+        }
     }
 
     #[test]
