@@ -1406,6 +1406,20 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
     0
 }
 
+/// Overwrite a file without emptying it first, as GNU tar does, so that a
+/// failed write does not cost the whole archive.
+fn overwrite(path: &str, data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    let old_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    // Only bytes past the old end need new space. Written first, a full disk
+    // is noticed while the old members are still untouched.
+    let (head, tail) = data.split_at(old_len.min(data.len()));
+    file.write_all_at(tail, head.len() as u64)?;
+    file.write_all_at(head, 0)?;
+    file.set_len(data.len() as u64)
+}
+
 fn checksum_ok(block: &[u8]) -> bool {
     if block.len() != BLOCK {
         return false;
@@ -1532,10 +1546,14 @@ fn scan_raw_members(data: &[u8]) -> Result<Vec<RawMember>, String> {
     Ok(members)
 }
 
+/// True for the member itself and, as in GNU tar, for everything below it.
 fn names_match(member: &str, wanted: &str) -> bool {
     let a = member.trim_end_matches('/').trim_start_matches("./");
     let b = wanted.trim_end_matches('/').trim_start_matches("./");
-    a == b
+    // "" and "/" name no member. They must not match every absolute name.
+    !b.is_empty()
+        && a.strip_prefix(b)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn run_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
@@ -1570,6 +1588,7 @@ fn run_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
         }
     }
     let mut out = Vec::new();
+    let mut dropped = false;
     for member in &members {
         let drop = !member.global
             && req
@@ -1577,6 +1596,7 @@ fn run_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
                 .iter()
                 .any(|wanted| names_match(&member.name, wanted));
         if drop {
+            dropped = true;
             continue;
         }
         if let Some(chunk) = data.get(member.start..member.end) {
@@ -1584,7 +1604,9 @@ fn run_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
         }
     }
     finish_archive(&mut out);
-    if let Err(e) = fs::write(&req.archive, &out) {
+    // With nothing to delete the file stays as it is. It may not even be an
+    // archive: a file shorter than one block has no members either.
+    if dropped && let Err(e) = overwrite(&req.archive, &out) {
         eprintln!("{name}: {}: {}", req.archive, io_message(&e));
         return 2;
     }
@@ -2061,6 +2083,57 @@ mod tests {
         logical.push_str("/payload.txt");
         assert!(logical.len() > 4096, "logical path length {}", logical.len());
         (logical, b"long-path\n".to_vec())
+    }
+
+    fn delete(archive: &Path, wanted: &str) -> i32 {
+        let req = CreateDeleteRequest {
+            delete: true,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: false,
+            files: vec![wanted.to_string()],
+        };
+        run_delete(&req, "tar")
+    }
+
+    #[test]
+    fn delete_without_a_match_leaves_the_file_alone() {
+        let dir = temp_dir();
+        let note = dir.join("note.txt");
+        fs::write(&note, b"not an archive\n").unwrap();
+        assert_eq!(delete(&note, "a"), 2);
+        assert_eq!(fs::read(&note).unwrap(), b"not an archive\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_of_a_directory_takes_its_contents() {
+        let dir = temp_dir();
+        let path = dir.join("d.tar");
+        let mut archive = header("d/", 0, b'5').to_vec();
+        append_member(&mut archive, "d/f", b"1");
+        append_member(&mut archive, "dd", b"2");
+        fs::write(&path, &archive).unwrap();
+        assert_eq!(delete(&path, "d"), 0);
+        let members = scan_raw_members(&fs::read(&path).unwrap()).unwrap();
+        let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["dd"]);
+        assert!(!names_match("/abs/f", "/") && !names_match("/abs/f", ""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overwriting_works_for_longer_and_shorter_data() {
+        let dir = temp_dir();
+        let path = dir.join("a");
+        let name = path.to_string_lossy();
+        for (old, new) in [("123456", "ab"), ("12", "abcdef"), ("123", "")] {
+            fs::write(&path, old).unwrap();
+            overwrite(&name, new.as_bytes()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), new.as_bytes());
+        }
+        assert!(overwrite("/dev/full", b"a").is_err());
+        assert!(overwrite(&dir.join("missing").to_string_lossy(), b"a").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn read_long_file(path: &str) -> Vec<u8> {
