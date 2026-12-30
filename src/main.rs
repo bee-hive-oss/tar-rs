@@ -839,6 +839,14 @@ fn run_create_or_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
 
 fn octal_bytes(value: u64, width: usize) -> Vec<u8> {
     let mut text = format!("{value:o}");
+    if text.len() >= width {
+        // Too big for octal: GNU tar writes the number as big-endian binary
+        // and marks it with the high bit of the first byte.
+        let mut out = vec![0; width];
+        out[width - 8..].copy_from_slice(&value.to_be_bytes());
+        out[0] |= 0x80;
+        return out;
+    }
     while text.len() + 1 < width {
         text.insert(0, '0');
     }
@@ -924,36 +932,23 @@ fn stored_name(path: &str) -> String {
     path.trim_start_matches("./").to_string()
 }
 
+/// Data areas of a sparse file, in whole blocks: a reader starts each area at a
+/// new block, so only the last one may end inside a block.
 fn sparse_segments(data: &[u8]) -> Vec<(usize, usize)> {
-    let mut segments = Vec::new();
-    let mut i = 0usize;
-    while i < data.len() {
-        while i < data.len() && data[i] == 0 {
-            i += 1;
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for (i, block) in data.chunks(BLOCK).enumerate() {
+        if block.iter().all(|b| *b == 0) {
+            continue;
         }
-        if i >= data.len() {
-            break;
+        let start = i * BLOCK;
+        match segments.last_mut() {
+            Some((offset, len)) if *offset + *len == start => *len += block.len(),
+            _ => segments.push((start, block.len())),
         }
-        let start = i;
-        let mut end = i;
-        while i < data.len() {
-            while i < data.len() && data[i] != 0 {
-                i += 1;
-            }
-            end = i;
-            let hole_start = i;
-            while i < data.len() && data[i] == 0 {
-                i += 1;
-            }
-            let hole_len = i - hole_start;
-            if hole_len >= BLOCK || i >= data.len() {
-                break;
-            }
-            end = i;
-        }
-        if end > start {
-            segments.push((start, end - start));
-        }
+    }
+    // A hole at the end needs an empty last area, or the file comes out short.
+    if segments.last().is_none_or(|(offset, len)| offset + len < data.len()) {
+        segments.push((data.len(), 0));
     }
     segments
 }
@@ -1083,6 +1078,32 @@ fn metadata_from_open(file: &File, label: &str) -> Result<(FileMeta, fs::Metadat
     ))
 }
 
+thread_local! {
+    /// Set when a file could not be stored. The others still are, as in GNU tar.
+    static FILE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn report_failed_file(message: &str) {
+    let program = program_name();
+    let program = program.rsplit('/').next().unwrap_or("tar");
+    eprintln!("{program}: {message}");
+    FILE_FAILED.set(true);
+}
+
+/// Open a file or directory to be archived.
+///
+/// Opening follows a link and blocks on a FIFO, so anything else is refused
+/// before that until this port can store it.
+fn open_for_archive(path: &Path, label: &str) -> Result<File, String> {
+    let kind = fs::symlink_metadata(path)
+        .map_err(|e| format!("{label}: {}", io_message(&e)))?
+        .file_type();
+    if !kind.is_file() && !kind.is_dir() {
+        return Err(format!("{label}: archiving this file type is not supported yet"));
+    }
+    File::open(path).map_err(|e| format!("{label}: {}", io_message(&e)))
+}
+
 fn collect_from_dir(
     dir: &File,
     logical: &str,
@@ -1102,7 +1123,19 @@ fn collect_from_dir(
     for name in entries {
         let child = proc_child(dir, &name);
         let child_logical = format!("{}/{}", logical.trim_end_matches('/'), name.to_string_lossy());
-        let opened = File::open(&child).map_err(|e| format!("{child_logical}: {}", io_message(&e)))?;
+        if name.to_str().is_none() {
+            report_failed_file(&format!(
+                "{child_logical}: names that are not UTF-8 are not supported yet"
+            ));
+            continue;
+        }
+        let opened = match open_for_archive(&child, &child_logical) {
+            Ok(file) => file,
+            Err(message) => {
+                report_failed_file(&message);
+                continue;
+            }
+        };
         let (meta, md) = metadata_from_open(&opened, &child_logical)?;
         if md.is_dir() {
             out_dirs.push((child_logical.clone(), meta, true, Vec::new()));
@@ -1149,7 +1182,7 @@ fn append_collected(
 fn append_operand(out: &mut Vec<u8>, path: &str, sparse: bool) -> Result<(), String> {
     let (parent, last, logical) = open_logical_parent(path)?;
     let child = proc_child(&parent, &last);
-    let opened = File::open(&child).map_err(|e| format!("{path}: {}", io_message(&e)))?;
+    let opened = open_for_archive(&child, path)?;
     let (meta, md) = metadata_from_open(&opened, path)?;
     let mut items = Vec::new();
     if md.is_dir() {
@@ -1188,8 +1221,7 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
     for file in &req.files {
         if let Err(msg) = append_operand(&mut out, file, req.sparse) {
             eprintln!("{name}: {msg}");
-            eprintln!("{name}: Error is not recoverable: exiting now");
-            return 2;
+            FILE_FAILED.set(true);
         }
     }
     finish_archive(&mut out);
@@ -1202,6 +1234,10 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
     } else {
         fs::write(&req.archive, &out)
     };
+    if FILE_FAILED.replace(false) && write_result.is_ok() {
+        eprintln!("{name}: Exiting with failure status due to previous errors");
+        return 2;
+    }
     if let Err(e) = write_result {
         eprintln!("{name}: {}: {}", req.archive, io_message(&e));
         return 2;
@@ -1744,6 +1780,54 @@ mod tests {
         let members = scan_raw_members(&after).unwrap();
         assert!(members.iter().all(|m| !names_match(&m.name, &sparse.to_string_lossy())));
         assert!(members.iter().any(|m| m.name.ends_with("keep.txt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_areas_start_and_end_on_blocks() {
+        let mut data = vec![0u8; 5000];
+        data[0] = b'x';
+        data[4999] = b'y';
+        assert_eq!(sparse_segments(&data), [(0, 512), (4608, 392)]);
+        data[4999] = 0;
+        assert_eq!(sparse_segments(&data), [(0, 512), (5000, 0)]);
+        assert_eq!(sparse_segments(&[0; 5000]), [(5000, 0)]);
+    }
+
+    #[test]
+    fn numbers_too_big_for_octal_are_written_as_binary() {
+        assert_eq!(octal_bytes(0o7777777, 8), b"7777777\0");
+        assert_eq!(octal_bytes(0o10000000, 8), b"\x80\0\0\0\0\x20\0\0");
+        assert_eq!(octal_bytes(0x2_0000_0000, 12), b"\x80\0\0\0\0\0\0\x02\0\0\0\0");
+    }
+
+    #[test]
+    fn files_that_cannot_be_stored_do_not_stop_the_others() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir();
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"1").unwrap();
+        fs::write(src.join(std::ffi::OsStr::from_bytes(b"\xff")), b"1").unwrap();
+        std::os::unix::fs::symlink("a", src.join("link")).unwrap();
+        fs::write(src.join("z"), b"1").unwrap();
+        let archive = dir.join("a.tar");
+        let create = |names: &[&str]| {
+            let create = CreateDeleteRequest {
+                delete: false,
+                archive: archive.to_string_lossy().into_owned(),
+                sparse: false,
+                files: names
+                    .iter()
+                    .map(|name| dir.join(name).to_string_lossy().into_owned())
+                    .collect(),
+            };
+            let status = run_create(&create, "tar");
+            (status, scan_raw_members(&fs::read(&archive).unwrap()).unwrap().len())
+        };
+        // The directory, "a" and "z", then "a" once more.
+        assert_eq!(create(&["src", "missing", "src/link", "src/a"]), (2, 4));
+        assert_eq!(create(&["src/a"]), (0, 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
