@@ -39,6 +39,11 @@ fn main() {
         .and_then(|s| s.to_str())
         .unwrap_or("tar");
     if let Some(code) = run_archive_if_requested(&args, name) {
+        if let Some(damage) = DAMAGE.take() {
+            eprintln!("{name}: {damage}");
+            eprintln!("{name}: Exiting with failure status due to previous errors");
+            std::process::exit(2);
+        }
         std::process::exit(code);
     }
     // Not yet a full implementation. Exit 2 so the official suite records a
@@ -226,7 +231,14 @@ struct Member {
     directory: bool,
 }
 
+thread_local! {
+    /// What is wrong with an archive that `read_archive` could read in part.
+    static DAMAGE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Read an archive in records of blocking_factor * 512 bytes.
+///
+/// A damaged archive still gives its intact members, and `DAMAGE` is set.
 ///
 /// A read that returns fewer bytes than the record size is clipped to the
 /// bytes actually received. Header views are 512-byte slices taken from that
@@ -239,43 +251,74 @@ fn read_archive(reader: &mut dyn Read, blocking_factor: usize) -> Result<Vec<Mem
     let mut record = vec![0u8; record_size];
     let mut members = Vec::new();
     let mut state = ReadState::Header;
-    let mut zero_blocks = 0usize;
     let mut saw_end = false;
     let mut pending_name: Option<String> = None;
+    let mut read_any = false;
 
     loop {
         let n = read_record(reader, &mut record)?;
         if n == 0 {
             break;
         }
+        read_any = true;
         // Clip to the bytes actually received. n is never larger than the buffer.
         let received = record
             .get(..n)
             .ok_or_else(|| "short read exceeded the record buffer".to_string())?;
-        if received.len() % BLOCK != 0 {
-            return Err("Unexpected EOF in archive".to_string());
-        }
-        for block in received.as_chunks::<BLOCK>().0 {
+        let (blocks, partial) = received.as_chunks::<BLOCK>();
+        for block in blocks {
+            if matches!(state, ReadState::Header)
+                && block.iter().any(|b| *b != 0)
+                && !checksum_ok(block)
+            {
+                // The next header is found by its checksum, as in GNU tar.
+                let message = if members.is_empty() {
+                    "This does not look like a tar archive"
+                } else {
+                    "Skipping to next header"
+                };
+                DAMAGE.set(Some(message.to_string()));
+                pending_name = None;
+                continue;
+            }
             step_block(
                 block,
                 &mut state,
                 &mut members,
-                &mut zero_blocks,
                 &mut saw_end,
                 &mut pending_name,
             )?;
+            // Whatever follows the end marker is not part of the archive.
+            if saw_end {
+                return Ok(members);
+            }
+        }
+        if !partial.is_empty() {
+            return cut_off(members);
         }
         if n < record_size {
             continue;
         }
     }
 
-    match state {
-        ReadState::Data { remaining, .. } if remaining > 0 => {
-            Err("Unexpected EOF in archive".to_string())
-        }
-        _ => Ok(members),
+    if !read_any {
+        return Err("This does not look like a tar archive".to_string());
     }
+    match state {
+        ReadState::Header if pending_name.is_none() => Ok(members),
+        _ => cut_off(members),
+    }
+}
+
+/// The result for an archive that ends too early.
+fn cut_off(members: Vec<Member>) -> Result<Vec<Member>, String> {
+    let message = "Unexpected EOF in archive".to_string();
+    if members.is_empty() {
+        // Damage found before says more about the file than its end does.
+        return Err(DAMAGE.take().unwrap_or(message));
+    }
+    DAMAGE.set(Some(message));
+    Ok(members)
 }
 
 fn read_record(reader: &mut dyn Read, record: &mut [u8]) -> Result<usize, String> {
@@ -310,10 +353,12 @@ enum ReadState {
         directory: bool,
         size: usize,
     },
+    /// The data of a header that describes the next member: `L`, `K`, `x` or `g`.
     LongName {
         remaining: usize,
         data: Vec<u8>,
         size: usize,
+        typeflag: u8,
     },
 }
 
@@ -321,7 +366,6 @@ fn step_block(
     block: &[u8],
     state: &mut ReadState,
     members: &mut Vec<Member>,
-    zero_blocks: &mut usize,
     saw_end: &mut bool,
     pending_name: &mut Option<String>,
 ) -> Result<(), String> {
@@ -330,26 +374,33 @@ fn step_block(
     }
     match state {
         ReadState::Header => {
+            // GNU tar stops at the first zero block, even when it is a lone one.
             if block.iter().all(|b| *b == 0) {
-                *zero_blocks += 1;
-                if *zero_blocks >= 1 {
-                    *saw_end = true;
-                }
+                *saw_end = true;
                 return Ok(());
             }
-            *zero_blocks = 0;
             let header = parse_header(block)?;
             let typeflag = block.get(156).copied().unwrap_or(b'0');
-            if typeflag == b'L' {
+            if matches!(typeflag, b'L' | b'K' | b'x' | b'g') {
+                if header.size == 0 {
+                    return Ok(());
+                }
                 *state = ReadState::LongName {
                     remaining: padded_size(header.size)?,
                     data: Vec::new(),
                     size: header.size,
+                    typeflag,
                 };
                 return Ok(());
             }
             let name = pending_name.take().unwrap_or(header.name);
-            if header.size == 0 || header.directory {
+            // shortcut: names are kept as text, so other bytes were replaced on
+            // the way here. Stop instead of using a different name.
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                return Err(format!("{name}: names that are not UTF-8 are not supported yet"));
+            }
+            // A directory from `--incremental` (`D`) is followed by a list of its files.
+            if header.size == 0 || (header.directory && typeflag != b'D') {
                 members.push(Member {
                     name,
                     data: Vec::new(),
@@ -394,6 +445,7 @@ fn step_block(
             remaining,
             data,
             size,
+            typeflag,
         } => {
             let take = (*remaining).min(BLOCK);
             let piece = block
@@ -403,13 +455,55 @@ fn step_block(
             *remaining -= take;
             if *remaining == 0 {
                 data.truncate(*size);
-                let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
-                *pending_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
+                match typeflag {
+                    b'L' => {
+                        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+                        *pending_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
+                    }
+                    b'K' => {}
+                    _ => {
+                        if let Some(path) = read_pax_records(data, *typeflag == b'g')? {
+                            *pending_name = Some(path);
+                        }
+                    }
+                }
                 *state = ReadState::Header;
             }
             Ok(())
         }
     }
+}
+
+/// Read the `LENGTH KEY=VALUE` records of a pax header and return a new name for
+/// the next member. Records that would change the name, the data or the link
+/// target are errors, any other one is skipped, as GNU tar does with unknown ones.
+fn read_pax_records(mut data: &[u8], global: bool) -> Result<Option<String>, String> {
+    let mut path = None;
+    while !data.is_empty() {
+        let record = data
+            .iter()
+            .position(|b| *b == b' ')
+            .and_then(|space| {
+                let length = std::str::from_utf8(&data[..space]).ok()?.parse().ok()?;
+                let record = data.get(space + 1..length)?.strip_suffix(b"\n")?;
+                data = &data[length..];
+                Some(record)
+            })
+            .ok_or_else(|| "Malformed extended header".to_string())?;
+        let record = String::from_utf8_lossy(record);
+        match record.split_once('=') {
+            Some(("path", value)) if !global => path = Some(value.to_string()),
+            Some((key, _))
+                if matches!(key, "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize")
+                    || key.starts_with("GNU.") =>
+            {
+                return Err(format!("the pax header record '{key}' is not supported yet"));
+            }
+            Some(_) => {}
+            None => return Err("Malformed extended header".to_string()),
+        }
+    }
+    Ok(path)
 }
 
 fn padded_size(size: usize) -> Result<usize, String> {
@@ -447,13 +541,7 @@ fn parse_header(block: &[u8]) -> Result<Header, String> {
     if stored != sum as usize {
         return Err("bad header checksum".to_string());
     }
-    let name = field_string(block.get(..100).unwrap_or(&[]));
-    let prefix = field_string(block.get(345..500).unwrap_or(&[]));
-    let full = if prefix.is_empty() {
-        name
-    } else {
-        format!("{prefix}/{name}")
-    };
+    let full = header_name(block);
     let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
     let typeflag = block.get(156).copied().unwrap_or(b'0');
     let directory = typeflag == b'5' || full.ends_with('/');
@@ -466,12 +554,22 @@ fn parse_header(block: &[u8]) -> Result<Header, String> {
 
 fn field_string(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end])
-        .trim_end()
-        .to_string()
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 fn parse_octal(bytes: &[u8]) -> Result<usize, String> {
+    // GNU tar stores a number too big for the octal field as a big-endian
+    // binary one and marks it with the high bit of the first byte.
+    if let Some((first, rest)) = bytes.split_first()
+        && first & 0x80 != 0
+    {
+        return rest
+            .iter()
+            .try_fold(usize::from(first & 0x7f), |n, b| {
+                n.checked_mul(256)?.checked_add(usize::from(*b))
+            })
+            .ok_or_else(|| "number out of range in archive header".to_string());
+    }
     let text = bytes
         .iter()
         .copied()
@@ -1390,6 +1488,131 @@ mod tests {
         let mut cursor = std::io::Cursor::new(archive);
         let err = read_archive(&mut cursor, DEFAULT_BLOCKING_FACTOR).unwrap_err();
         assert!(err.contains("Unexpected EOF"), "{err}");
+    }
+
+    #[test]
+    fn reading_stops_at_the_end_marker() {
+        let mut archive = Vec::new();
+        append_member(&mut archive, "a", b"1");
+        archive.extend([0u8; BLOCK]);
+        append_member(&mut archive, "b", b"2");
+        archive.extend(b"trailing garbage");
+        let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "a");
+    }
+
+    #[test]
+    fn intact_members_of_a_damaged_archive_are_kept() {
+        let mut archive = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            append_member(&mut archive, name, &[b'x'; 600]);
+        }
+        let read = |archive: &[u8]| {
+            let members = read_archive(&mut { archive }, 1).unwrap();
+            let names: Vec<String> = members.into_iter().map(|m| m.name).collect();
+            (names.concat(), DAMAGE.take())
+        };
+        let cut = || Some("Unexpected EOF in archive".to_string());
+        assert_eq!(read(&archive), ("abcd".to_string(), None));
+        // Every member has three blocks. The cuts are in the data and in a header.
+        assert_eq!(read(&archive[..BLOCK * 8 + 7]), ("ab".to_string(), cut()));
+        assert_eq!(read(&archive[..BLOCK * 6 + 7]), ("ab".to_string(), cut()));
+        archive[BLOCK * 3] ^= 1;
+        let skipped = Some("Skipping to next header".to_string());
+        assert_eq!(read(&archive), ("acd".to_string(), skipped));
+        archive[0] ^= 1;
+        assert_eq!(read(&archive).0, "cd");
+        let (names, damage) = read(&[b'x'; BLOCK * 2]);
+        assert_eq!(names, "");
+        assert!(damage.unwrap().contains("does not look like a tar archive"));
+    }
+
+    #[test]
+    fn empty_file_is_not_an_archive() {
+        let err = read_archive(&mut io::empty(), 1).unwrap_err();
+        assert!(err.contains("does not look like a tar archive"), "{err}");
+    }
+
+    #[test]
+    fn header_without_its_member_is_an_unexpected_end() {
+        let mut archive = Vec::new();
+        archive.extend(header("././@LongLink", 5, b'L'));
+        assert!(read_archive(&mut archive.as_slice(), 1).is_err());
+        archive.extend([b'n'; BLOCK]);
+        assert!(read_archive(&mut archive.as_slice(), 1).is_err());
+    }
+
+    /// A header with data for the next member, followed by the member "a".
+    fn with_header(typeflag: u8, data: &[u8]) -> Vec<u8> {
+        let mut archive = header("extra", data.len(), typeflag).to_vec();
+        archive.extend(data);
+        pad_block(&mut archive, data.len());
+        append_member(&mut archive, "a", b"1");
+        archive
+    }
+
+    #[test]
+    fn extended_headers_describe_the_next_member() {
+        for (typeflag, data, name) in [
+            (b'K', "target", "a"),
+            (b'g', "17 comment=12345\n", "a"),
+            (b'x', "13 mtime=1.5\n10 path=b\n", "b"),
+            (b'x', "16 SCHILY.dev=3\n", "a"),
+            (b'x', "", "a"),
+        ] {
+            let archive = with_header(typeflag, data.as_bytes());
+            let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+            assert_eq!(members.len(), 1, "{data}");
+            assert_eq!(members[0].name, name, "{data}");
+        }
+        for (typeflag, data, message) in [
+            (b'x', "10 size=5\n", "'size' is not supported yet"),
+            (b'g', "10 path=b\n", "'path' is not supported yet"),
+            (b'x', "22 GNU.sparse.major=1\n", "'GNU.sparse.major' is not supported yet"),
+            (b'x', "99 path=b\n", "Malformed"),
+            (b'x', "3 path=b\n", "Malformed"),
+            (b'x', "0 path=b\n", "Malformed"),
+            (b'x', "path", "Malformed"),
+        ] {
+            let archive = with_header(typeflag, data.as_bytes());
+            let err = read_archive(&mut archive.as_slice(), 1).unwrap_err();
+            assert!(err.contains(message), "{data}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_file_list_of_an_incremental_directory_is_skipped() {
+        let mut archive = header("d/", 4, b'D').to_vec();
+        archive.extend(b"Ya\0\0");
+        pad_block(&mut archive, 4);
+        append_member(&mut archive, "d/a", b"1");
+        let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members[0].directory);
+        assert_eq!(members[1].name, "d/a");
+    }
+
+    #[test]
+    fn member_names_are_read_exactly() {
+        // Old GNU headers keep time stamps where ustar keeps the prefix.
+        let mut block = header("blank ", 0, b'0');
+        block[257..265].copy_from_slice(b"ustar  \0");
+        block[345..357].copy_from_slice(&octal_field(0o1234567, 12));
+        finish_checksum(&mut block);
+        let members = read_archive(&mut block.as_slice(), 1).unwrap();
+        assert_eq!(members[0].name, "blank ");
+
+        block[0] = 0xff;
+        finish_checksum(&mut block);
+        let err = read_archive(&mut block.as_slice(), 1).unwrap_err();
+        assert!(err.contains("not UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn big_numbers_are_read_as_binary() {
+        assert_eq!(parse_octal(b"\x80\0\0\x02\0\0\0\0"), Ok(0x2_0000_0000));
+        assert!(parse_octal(&[0xff; 12]).is_err());
     }
 
     #[test]
