@@ -252,6 +252,8 @@ fn io_message(err: &io::Error) -> String {
 
 #[derive(Debug)]
 struct Member {
+    /// Set for a hard link: the member it is another name for.
+    link_target: Option<String>,
     name: String,
     data: Vec<u8>,
     directory: bool,
@@ -428,6 +430,7 @@ fn step_block(
             // A directory from `--incremental` (`D`) is followed by a list of its files.
             if header.size == 0 || (header.directory && typeflag != b'D') {
                 members.push(Member {
+                    link_target: header.link_target,
                     name,
                     data: Vec::new(),
                     directory: header.directory,
@@ -459,6 +462,7 @@ fn step_block(
             if *remaining == 0 {
                 data.truncate(*size);
                 members.push(Member {
+                    link_target: None,
                     name: name.clone(),
                     data: std::mem::take(data),
                     directory: *directory,
@@ -543,6 +547,7 @@ fn padded_size(size: usize) -> Result<usize, String> {
 }
 
 struct Header {
+    link_target: Option<String>,
     name: String,
     size: usize,
     directory: bool,
@@ -572,6 +577,8 @@ fn parse_header(block: &[u8]) -> Result<Header, String> {
     let typeflag = block.get(156).copied().unwrap_or(b'0');
     let directory = typeflag == b'5' || full.ends_with('/');
     Ok(Header {
+        link_target: (typeflag == b'1')
+            .then(|| field_string(block.get(157..257).unwrap_or(&[]))),
         name: full,
         size,
         directory,
@@ -638,6 +645,31 @@ fn descend_dirs(start: &File, components: &[std::ffi::OsString], create: bool) -
     Ok(current)
 }
 
+/// Make `new`, the path for the member `name`, a hard link to the member `target`.
+fn extract_hard_link(root: &File, new: &Path, name: &str, target: &str) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    // A longer name does not fit the header field, so this one may be cut off.
+    if target.len() >= 100 || target.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(format!("{name}: this hard link target is not supported yet"));
+    }
+    let components = path_components(&safe_relative(target)?);
+    let (dirs, last) = components.split_at(components.len().saturating_sub(1));
+    let parent = descend_dirs(root, dirs, false)?;
+    let old = proc_child(&parent, last.first().ok_or("empty hard link target")?);
+    let mut linked = fs::hard_link(&old, new);
+    if let (Err(_), Ok(from), Ok(there)) =
+        (&linked, fs::symlink_metadata(&old), fs::symlink_metadata(new))
+    {
+        // Something is in the way. It may already be the same file.
+        linked = if (from.dev(), from.ino()) == (there.dev(), there.ino()) {
+            Ok(())
+        } else {
+            fs::remove_file(new).and_then(|()| fs::hard_link(&old, new))
+        };
+    }
+    linked.map_err(|e| format!("{name}: Cannot hard link to '{target}': {}", io_message(&e)))
+}
+
 fn path_components(path: &Path) -> Vec<std::ffi::OsString> {
     let mut out = Vec::new();
     for comp in path.components() {
@@ -657,6 +689,16 @@ fn extract_archive_member(dest: &Path, member: &Member) -> Result<(), String> {
     let root = open_dir_path(dest)?;
     let (dirs, last) = components.split_at(components.len() - 1);
     let parent = descend_dirs(&root, dirs, true)?;
+    if let Some(old) = &member.link_target {
+        return extract_hard_link(&root, &proc_child(&parent, &last[0]), &member.name, old);
+    }
+    // Writing into a file with several names would change all of them. GNU tar
+    // gives this one a new file.
+    let existing = fs::symlink_metadata(proc_child(&parent, &last[0]));
+    if !member.directory && existing.is_ok_and(|m| m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) > 1) {
+        fs::remove_file(proc_child(&parent, &last[0]))
+            .map_err(|e| format!("{}: {}", member.name, io_message(&e)))?;
+    }
     let target = proc_child(&parent, &last[0]);
     if member.directory {
         match fs::create_dir(&target) {
@@ -888,6 +930,9 @@ fn put_name(block: &mut [u8], name: &str) {
 }
 
 struct FileMeta {
+    /// Device and inode, the same for all names of a file.
+    id: (u64, u64),
+    nlink: u64,
     mode: u64,
     uid: u64,
     gid: u64,
@@ -1054,6 +1099,54 @@ fn append_sparse_file(
     pad_block(out, plen);
 }
 
+/// What has to be remembered between the members of a new archive.
+struct Creation<'a> {
+    program: &'a str,
+    /// The archive itself, if it exists already.
+    archive: Option<(u64, u64)>,
+    /// First stored name of each file that has more than one.
+    links: std::collections::HashMap<(u64, u64), String>,
+}
+
+impl<'a> Creation<'a> {
+    fn new(program: &'a str, archive: &str) -> Self {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::MetadataExt;
+        let archive = if archive == "-" {
+            let stdout = io::stdout().as_fd().try_clone_to_owned();
+            stdout.and_then(|fd| File::from(fd).metadata())
+        } else {
+            fs::metadata(archive)
+        };
+        Creation {
+            program,
+            archive: archive.ok().map(|meta| (meta.dev(), meta.ino())),
+            links: std::collections::HashMap::new(),
+        }
+    }
+
+    fn is_archive(&self, meta: &FileMeta, name: &str) -> bool {
+        let same = self.archive == Some(meta.id);
+        if same {
+            eprintln!(
+                "{}: {name}: archive cannot contain itself; not dumped",
+                self.program
+            );
+        }
+        same
+    }
+}
+
+fn append_hard_link(out: &mut Vec<u8>, name: &str, meta: &FileMeta, target: &str) {
+    if name.len() > 100 {
+        append_long_name(out, name, meta);
+    }
+    let mut header = base_header(name, meta, 0, b'1', false);
+    header[157..157 + target.len()].copy_from_slice(target.as_bytes());
+    finish_checksum(&mut header);
+    out.extend_from_slice(&header);
+}
+
 fn append_regular(out: &mut Vec<u8>, name: &str, meta: &FileMeta, data: &[u8], directory: bool) {
     if name.len() > 100 {
         append_long_name(out, name, meta);
@@ -1109,6 +1202,8 @@ fn metadata_from_open(file: &File, label: &str) -> Result<(FileMeta, fs::Metadat
     let mtime = meta.mtime();
     Ok((
         FileMeta {
+            id: (meta.dev(), meta.ino()),
+            nlink: meta.nlink(),
             mode: u64::from(meta.mode() & 0o7777),
             uid: u64::from(meta.uid()),
             gid: u64::from(meta.gid()),
@@ -1145,6 +1240,7 @@ fn open_for_archive(path: &Path, label: &str) -> Result<File, String> {
 }
 
 fn collect_from_dir(
+    creation: &Creation,
     dir: &File,
     logical: &str,
     out_dirs: &mut Vec<(String, FileMeta, bool, Vec<u8>)>,
@@ -1177,9 +1273,12 @@ fn collect_from_dir(
             }
         };
         let (meta, md) = metadata_from_open(&opened, &child_logical)?;
+        if creation.is_archive(&meta, &child_logical) {
+            continue;
+        }
         if md.is_dir() {
             out_dirs.push((child_logical.clone(), meta, true, Vec::new()));
-            collect_from_dir(&opened, &child_logical, out_dirs)?;
+            collect_from_dir(creation, &opened, &child_logical, out_dirs)?;
         } else if md.is_file() {
             let mut data = Vec::new();
             let mut reader = opened;
@@ -1193,6 +1292,7 @@ fn collect_from_dir(
 }
 
 fn append_collected(
+    creation: &mut Creation,
     out: &mut Vec<u8>,
     name: &str,
     meta: &FileMeta,
@@ -1207,6 +1307,19 @@ fn append_collected(
         append_regular(out, &dir_name, meta, &[], true);
         return;
     }
+    if meta.nlink > 1 {
+        match creation.links.get(&meta.id) {
+            // shortcut: a longer target needs a "K" header, store the data again.
+            Some(first) if first.len() < 100 => {
+                append_hard_link(out, name, meta, first);
+                return;
+            }
+            Some(_) => {}
+            None => {
+                creation.links.insert(meta.id, name.to_string());
+            }
+        }
+    }
     if sparse {
         let segments = sparse_segments(data);
         if is_sparse_worthy(data, &segments) {
@@ -1217,15 +1330,23 @@ fn append_collected(
     append_regular(out, name, meta, data, false);
 }
 
-fn append_operand(out: &mut Vec<u8>, path: &str, sparse: bool) -> Result<(), String> {
+fn append_operand(
+    creation: &mut Creation,
+    out: &mut Vec<u8>,
+    path: &str,
+    sparse: bool,
+) -> Result<(), String> {
     let (parent, last, logical) = open_logical_parent(path)?;
     let child = proc_child(&parent, &last);
     let opened = open_for_archive(&child, path)?;
     let (meta, md) = metadata_from_open(&opened, path)?;
+    if creation.is_archive(&meta, path) {
+        return Ok(());
+    }
     let mut items = Vec::new();
     if md.is_dir() {
         items.push((logical.clone(), meta, true, Vec::new()));
-        collect_from_dir(&opened, &logical, &mut items)?;
+        collect_from_dir(creation, &opened, &logical, &mut items)?;
     } else if md.is_file() {
         let mut data = Vec::new();
         let mut reader = opened;
@@ -1237,7 +1358,7 @@ fn append_operand(out: &mut Vec<u8>, path: &str, sparse: bool) -> Result<(), Str
         return Err(format!("{path}: not a regular file"));
     }
     for (name, meta, directory, data) in &items {
-        append_collected(out, name, meta, *directory, data, sparse);
+        append_collected(creation, out, name, meta, *directory, data, sparse);
     }
     Ok(())
 }
@@ -1255,9 +1376,10 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
         eprintln!("{name}: Error is not recoverable: exiting now");
         return 2;
     }
+    let mut creation = Creation::new(name, &req.archive);
     let mut out = Vec::new();
     for file in &req.files {
-        if let Err(msg) = append_operand(&mut out, file, req.sparse) {
+        if let Err(msg) = append_operand(&mut creation, &mut out, file, req.sparse) {
             eprintln!("{name}: {msg}");
             FILE_FAILED.set(true);
         }
@@ -1987,6 +2109,73 @@ mod tests {
         let extracted_file = dest.join(found.trim_start_matches('/'));
         assert_eq!(read_long_file(&extracted_file.to_string_lossy()), payload);
         let _ = logical;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_links_are_stored_once_and_extracted_as_links() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir();
+        let src = dir.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"data").unwrap();
+        fs::hard_link(src.join("a"), src.join("b")).unwrap();
+        let archive = dir.join("a.tar");
+        let create = CreateDeleteRequest {
+            delete: false,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: false,
+            files: vec![src.to_string_lossy().into_owned()],
+        };
+        assert_eq!(run_create(&create, "tar"), 0);
+        let bytes = fs::read(&archive).unwrap();
+        let members = read_archive(&mut bytes.as_slice(), DEFAULT_BLOCKING_FACTOR).unwrap();
+        assert_eq!(members[2].link_target.as_ref(), Some(&members[1].name));
+
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let extracted = |name: &str| out.join(name.trim_start_matches('/'));
+        // Twice: the second time every name exists already.
+        for _ in 0..2 {
+            for member in &members {
+                extract_archive_member(&out, member).unwrap();
+            }
+            let a = fs::metadata(extracted(&members[1].name)).unwrap();
+            let b = fs::metadata(extracted(&members[2].name)).unwrap();
+            assert_eq!((a.ino(), a.len(), a.nlink()), (b.ino(), 4, 2));
+        }
+        // A separate file replaces one name and leaves the other alone.
+        let mut b = Vec::new();
+        append_member(&mut b, &members[2].name, b"new");
+        let b = read_archive(&mut b.as_slice(), 1).unwrap();
+        extract_archive_member(&out, &b[0]).unwrap();
+        assert_eq!(fs::read(extracted(&members[1].name)).unwrap(), b"data");
+        assert_eq!(fs::read(extracted(&members[2].name)).unwrap(), b"new");
+        let root = File::open(&out).unwrap();
+        for target in ["", "missing", "../a.tar"] {
+            let result = extract_hard_link(&root, &out.join("x"), "x", target);
+            assert!(result.is_err(), "{target}");
+        }
+        assert!(!out.join("x").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_archive_does_not_contain_itself() {
+        let dir = temp_dir();
+        fs::write(dir.join("a"), b"data").unwrap();
+        let archive = dir.join("a.tar");
+        let create = CreateDeleteRequest {
+            delete: false,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: false,
+            files: vec![dir.to_string_lossy().into_owned()],
+        };
+        for _ in 0..2 {
+            assert_eq!(run_create(&create, "tar"), 0);
+            let members = scan_raw_members(&fs::read(&archive).unwrap()).unwrap();
+            assert_eq!(members.len(), 2);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
