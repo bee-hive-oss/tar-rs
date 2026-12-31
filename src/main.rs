@@ -485,7 +485,7 @@ fn step_block(
                 *saw_end = true;
                 return Ok(());
             }
-            let header = parse_header(block)?;
+            let mut header = parse_header(block)?;
             let typeflag = block.get(156).copied().unwrap_or(b'0');
             if matches!(typeflag, b'L' | b'K' | b'x' | b'g') {
                 if header.size == 0 {
@@ -505,6 +505,9 @@ fn step_block(
             if name.contains(char::REPLACEMENT_CHARACTER) {
                 return Err(format!("{name}: names that are not UTF-8 are not supported yet"));
             }
+            // The header holds only the first 100 bytes of a long name. A slash at the
+            // end of those may be one in the middle.
+            header.directory |= name.ends_with('/');
             // A directory from `--incremental` (`D`) is followed by a list of its files.
             if header.size == 0 || (header.directory && typeflag != b'D') {
                 members.push(Member {
@@ -663,7 +666,7 @@ fn parse_header(block: &[u8]) -> Result<Header, String> {
     let full = header_name(block);
     let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
     let typeflag = block.get(156).copied().unwrap_or(b'0');
-    let directory = typeflag == b'5' || full.ends_with('/');
+    let directory = typeflag == b'5';
     Ok(Header {
         link_target: (typeflag == b'1')
             .then(|| field_string(block.get(157..257).unwrap_or(&[]))),
@@ -2006,6 +2009,21 @@ mod tests {
         assert_eq!(members.len(), 2);
         assert!(members[0].directory);
         assert_eq!(members[1].name, "d/a");
+    }
+
+    #[test]
+    fn a_slash_where_a_long_name_is_cut_off_makes_no_directory() {
+        let name = format!("{}/file", "d".repeat(99));
+        for data in ["", "text"] {
+            let mut archive = header("././@LongLink", name.len(), b'L').to_vec();
+            archive.extend(name.as_bytes());
+            pad_block(&mut archive, name.len());
+            append_member(&mut archive, &name[..100], data.as_bytes());
+            let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+            assert_eq!(members.len(), 1);
+            assert_eq!((members[0].name.as_str(), members[0].directory), (name.as_str(), false));
+            assert_eq!(members[0].data, data.as_bytes());
+        }
     }
 
     #[test]
