@@ -595,11 +595,9 @@ fn step_block(
     }
 }
 
-/// Read the `LENGTH KEY=VALUE` records of a pax header and return a new name for
-/// the next member. Records that would change the name, the data or the link
-/// target are errors, any other one is skipped, as GNU tar does with unknown ones.
-fn read_pax_records(mut data: &[u8], global: bool) -> Result<Option<String>, String> {
-    let mut path = None;
+/// Split a pax header into its `LENGTH KEY=VALUE` records.
+fn pax_records(mut data: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut records = Vec::new();
     while !data.is_empty() {
         let record = data
             .iter()
@@ -612,19 +610,49 @@ fn read_pax_records(mut data: &[u8], global: bool) -> Result<Option<String>, Str
             })
             .ok_or_else(|| "Malformed extended header".to_string())?;
         let record = String::from_utf8_lossy(record);
-        match record.split_once('=') {
-            Some(("path", value)) if !global => path = Some(value.to_string()),
-            Some((key, _))
-                if matches!(key, "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize")
-                    || key.starts_with("GNU.") =>
-            {
-                return Err(format!("the pax header record '{key}' is not supported yet"));
+        let (key, value) = record.split_once('=').ok_or("Malformed extended header")?;
+        records.push((key.to_string(), value.to_string()));
+    }
+    Ok(records)
+}
+
+fn unsupported_record(key: &str) -> String {
+    format!("the pax header record '{key}' is not supported yet")
+}
+
+/// Read a pax header and return a new name for the next member. Records that
+/// would change the name, the data or the link target are errors, any other one
+/// is skipped, as GNU tar does with unknown ones.
+fn read_pax_records(data: &[u8], global: bool) -> Result<Option<String>, String> {
+    let mut path = None;
+    for (key, value) in pax_records(data)? {
+        match key.as_str() {
+            "path" if !global => path = Some(value),
+            "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize" => {
+                return Err(unsupported_record(&key));
             }
-            Some(_) => {}
-            None => return Err("Malformed extended header".to_string()),
+            _ if key.starts_with("GNU.") => return Err(unsupported_record(&key)),
+            _ => {}
         }
     }
     Ok(path)
+}
+
+/// The name that a pax header gives to the member after it. A sparse file has
+/// its real name in a record of its own.
+fn pax_member_name(data: &[u8]) -> Result<Option<String>, String> {
+    let mut path = None;
+    let mut sparse_name = None;
+    for (key, value) in pax_records(data)? {
+        match key.as_str() {
+            "path" => path = Some(value),
+            "GNU.sparse.name" => sparse_name = Some(value),
+            // The member ends somewhere else than its own header says.
+            "size" => return Err(unsupported_record(&key)),
+            _ => {}
+        }
+    }
+    Ok(sparse_name.or(path))
 }
 
 fn padded_size(size: usize) -> Result<usize, String> {
@@ -1630,6 +1658,9 @@ fn scan_raw_members(data: &[u8]) -> Result<Vec<RawMember>, String> {
         }
         if typeflag == b'x' || typeflag == b'g' {
             let payload_end = skip_payload(offset, size, data.len())?;
+            if typeflag == b'x' {
+                pending_name = pax_member_name(&data[offset..offset + size])?.or(pending_name);
+            }
             offset = payload_end;
             if typeflag == b'g' {
                 members.push(RawMember {
@@ -2291,6 +2322,27 @@ mod tests {
         assert!(!names_match("./d/f", "d") && !names_match("f", "./f"));
         assert!(names_match("./d/f", "./d/") && names_match("./d/f", "."));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_goes_by_the_name_in_a_pax_header() {
+        let long = "n".repeat(150);
+        let mut archive = Vec::new();
+        for (record, name) in [
+            (format!("160 path={long}\n"), &long[..100]),
+            ("24 GNU.sparse.name=hole\n".to_string(), "GNUSparseFile.1/hole"),
+        ] {
+            archive.extend(header("PaxHeaders/x", record.len(), b'x'));
+            archive.extend(record.as_bytes());
+            pad_block(&mut archive, record.len());
+            append_member(&mut archive, name, b"text");
+        }
+        let names: Vec<String> =
+            scan_raw_members(&archive).unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, [long.as_str(), "hole"]);
+
+        let archive = with_header(b'x', b"10 size=5\n");
+        assert!(scan_raw_members(&archive).err().unwrap().contains("'size'"));
     }
 
     #[test]
