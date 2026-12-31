@@ -397,6 +397,7 @@ fn read_members(
     let mut state = ReadState::Header;
     let mut saw_end = false;
     let mut pending_name: Option<String> = None;
+    let mut pending_link: Option<String> = None;
     let mut read_any = false;
 
     loop {
@@ -423,6 +424,7 @@ fn read_members(
                 };
                 DAMAGE.set(Some(message.to_string()));
                 pending_name = None;
+                pending_link = None;
                 continue;
             }
             step_block(
@@ -432,6 +434,7 @@ fn read_members(
                 &mut members,
                 &mut saw_end,
                 &mut pending_name,
+                &mut pending_link,
             )?;
             // Whatever follows the end marker is not part of the archive.
             if saw_end {
@@ -517,6 +520,7 @@ fn step_block(
     members: &mut Vec<Member>,
     saw_end: &mut bool,
     pending_name: &mut Option<String>,
+    pending_link: &mut Option<String>,
 ) -> Result<(), String> {
     if block.len() != BLOCK {
         return Err("archive block is not 512 bytes".to_string());
@@ -543,6 +547,15 @@ fn step_block(
                 return Ok(());
             }
             let name = pending_name.take().unwrap_or(header.name);
+            if let Some(target) = pending_link.take() {
+                if header.link_target.is_some() {
+                    header.link_target = Some(target);
+                } else if keep_data && typeflag == b'2' {
+                    DAMAGE.set(Some(format!(
+                        "{name}: this symbolic link is not supported yet"
+                    )));
+                }
+            }
             // The header holds only the first 100 bytes of a long name. A slash at the
             // end of those may be one in the middle.
             header.directory |= name.ends_with('/');
@@ -617,14 +630,15 @@ fn step_block(
             if *remaining == 0 {
                 data.truncate(*size);
                 match typeflag {
-                    b'L' => {
-                        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
-                        *pending_name = Some(String::from_utf8_lossy(&data[..end]).into_owned());
-                    }
-                    b'K' => {}
+                    b'L' => *pending_name = Some(field_string(data)),
+                    b'K' => *pending_link = Some(field_string(data)),
                     _ => {
                         match pax_records(data) {
                             Ok(records) => {
+                                let link = records.iter().rfind(|(key, _)| key == "linkpath");
+                                if let Some((_, target)) = link {
+                                    *pending_link = Some(target.clone());
+                                }
                                 if let Some(path) = next_name(records, *typeflag == b'g')? {
                                     *pending_name = Some(path);
                                 }
@@ -666,14 +680,15 @@ fn unsupported_record(key: &str) -> String {
     format!("the pax header record '{key}' is not supported yet")
 }
 
-/// The new name that pax records give to the next member. Records that would
-/// change the name, the data or the link target are errors, any other one is
-/// skipped, as GNU tar does with unknown ones.
+/// The new name that pax records give to the next member. Other records that
+/// would change the name or the data are errors, any other one is skipped, as
+/// GNU tar does with unknown ones.
 fn next_name(records: Vec<(String, String)>, global: bool) -> Result<Option<String>, String> {
     let mut path = None;
     for (key, value) in records {
         match key.as_str() {
             "path" if !global => path = Some(value),
+            "linkpath" if !global => {}
             "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize" => {
                 return Err(unsupported_record(&key));
             }
@@ -813,9 +828,10 @@ fn descend_dirs(start: &File, components: &[std::ffi::OsString], create: bool) -
 /// Make `new`, the path for the member `name`, a hard link to the member `target`.
 fn extract_hard_link(root: &File, new: &Path, name: &str, target: &str) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    // A longer name does not fit the header field, so this one may be cut off.
-    if target.len() >= 100 || target.contains(char::REPLACEMENT_CHARACTER) {
-        return Err(format!("{name}: this hard link target is not supported yet"));
+    if target.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(format!(
+            "{name}: names that are not UTF-8 are not supported yet"
+        ));
     }
     let components = path_components(&safe_relative(target)?);
     let (dirs, last) = components.split_at(components.len().saturating_sub(1));
@@ -1140,10 +1156,12 @@ fn pad_block(out: &mut Vec<u8>, len: usize) {
     out.extend(std::iter::repeat_n(0u8, pad));
 }
 
-fn append_long_name(out: &mut Vec<u8>, name: &str, meta: &FileMeta) {
+/// Store a name that does not fit the header of the next member: `L` for its own
+/// name, `K` for the target of a link.
+fn append_long_name(out: &mut Vec<u8>, name: &str, meta: &FileMeta, typeflag: u8) {
     let mut payload = name.as_bytes().to_vec();
     payload.push(0);
-    let header = base_header("././@LongLink", meta, payload.len() as u64, b'L', true);
+    let header = base_header("././@LongLink", meta, payload.len() as u64, typeflag, true);
     out.extend_from_slice(&header);
     let len = payload.len();
     out.extend_from_slice(&payload);
@@ -1233,7 +1251,7 @@ fn append_sparse_file(
 ) {
     let stored: usize = segments.iter().map(|(_, n)| *n).sum();
     if name.len() > 100 {
-        append_long_name(out, name, meta);
+        append_long_name(out, name, meta, b'L');
     }
     let mut header = base_header(name, meta, stored as u64, b'S', true);
     let in_header = segments.len().min(4);
@@ -1331,18 +1349,22 @@ impl<'a> Creation<'a> {
 }
 
 fn append_hard_link(out: &mut Vec<u8>, name: &str, meta: &FileMeta, target: &str) {
+    if target.len() > 100 {
+        append_long_name(out, target, meta, b'K');
+    }
     if name.len() > 100 {
-        append_long_name(out, name, meta);
+        append_long_name(out, name, meta, b'L');
     }
     let mut header = base_header(name, meta, 0, b'1', false);
-    header[157..157 + target.len()].copy_from_slice(target.as_bytes());
+    let start = &target.as_bytes()[..target.len().min(100)];
+    header[157..157 + start.len()].copy_from_slice(start);
     finish_checksum(&mut header);
     out.extend_from_slice(&header);
 }
 
 fn append_regular(out: &mut Vec<u8>, name: &str, meta: &FileMeta, data: &[u8], directory: bool) {
     if name.len() > 100 {
-        append_long_name(out, name, meta);
+        append_long_name(out, name, meta, b'L');
     }
     let typeflag = if directory { b'5' } else { b'0' };
     let size = if directory { 0 } else { data.len() as u64 };
@@ -1501,17 +1523,11 @@ fn append_collected(
         return;
     }
     if meta.nlink > 1 {
-        match creation.links.get(&meta.id) {
-            // shortcut: a longer target needs a "K" header, store the data again.
-            Some(first) if first.len() < 100 => {
-                append_hard_link(out, name, meta, first);
-                return;
-            }
-            Some(_) => {}
-            None => {
-                creation.links.insert(meta.id, name.to_string());
-            }
+        if let Some(first) = creation.links.get(&meta.id) {
+            append_hard_link(out, name, meta, first);
+            return;
         }
+        creation.links.insert(meta.id, name.to_string());
     }
     if sparse {
         let segments = sparse_segments(data);
@@ -2621,6 +2637,32 @@ mod tests {
             assert!(result.is_err(), "{target}");
         }
         assert!(!out.join("x").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hard_link_can_have_a_long_target() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir();
+        for length in [99, 100, 101, 250] {
+            let target = "t".repeat(length);
+            fs::write(dir.join(&target), b"data").unwrap();
+            let (meta, _) = metadata_from_open(&File::open(&dir).unwrap(), "d").unwrap();
+            let mut gnu = Vec::new();
+            append_hard_link(&mut gnu, "link", &meta, &target);
+            let record = format!(" linkpath={target}\n");
+            let mut pax = with_header(b'x', format!("{}{record}", record.len() + 3).as_bytes());
+            pax.truncate(BLOCK * 2);
+            pax.extend(header("link", 0, b'1'));
+            for archive in [gnu, pax] {
+                let mut archive = archive.as_slice();
+                let members = read_archive(&mut archive, 1).unwrap();
+                assert_eq!(members[0].link_target.as_deref(), Some(target.as_str()));
+                extract_archive_member(&dir, &members[0]).unwrap();
+                assert_eq!(fs::metadata(dir.join("link")).unwrap().nlink(), 2);
+                fs::remove_file(dir.join("link")).unwrap();
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
