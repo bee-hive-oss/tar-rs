@@ -611,8 +611,14 @@ fn step_block(
                     }
                     b'K' => {}
                     _ => {
-                        if let Some(path) = read_pax_records(data, *typeflag == b'g')? {
-                            *pending_name = Some(path);
+                        match pax_records(data) {
+                            Ok(records) => {
+                                if let Some(path) = next_name(records, *typeflag == b'g')? {
+                                    *pending_name = Some(path);
+                                }
+                            }
+                            // GNU tar goes on, too: the member itself may be intact.
+                            Err(message) => DAMAGE.set(Some(message)),
                         }
                     }
                 }
@@ -648,12 +654,12 @@ fn unsupported_record(key: &str) -> String {
     format!("the pax header record '{key}' is not supported yet")
 }
 
-/// Read a pax header and return a new name for the next member. Records that
-/// would change the name, the data or the link target are errors, any other one
-/// is skipped, as GNU tar does with unknown ones.
-fn read_pax_records(data: &[u8], global: bool) -> Result<Option<String>, String> {
+/// The new name that pax records give to the next member. Records that would
+/// change the name, the data or the link target are errors, any other one is
+/// skipped, as GNU tar does with unknown ones.
+fn next_name(records: Vec<(String, String)>, global: bool) -> Result<Option<String>, String> {
     let mut path = None;
-    for (key, value) in pax_records(data)? {
+    for (key, value) in records {
         match key.as_str() {
             "path" if !global => path = Some(value),
             "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize" => {
@@ -2094,14 +2100,21 @@ mod tests {
             (b'x', "10 size=5\n", "'size' is not supported yet"),
             (b'g', "10 path=b\n", "'path' is not supported yet"),
             (b'x', "22 GNU.sparse.major=1\n", "'GNU.sparse.major' is not supported yet"),
-            (b'x', "99 path=b\n", "Malformed"),
-            (b'x', "3 path=b\n", "Malformed"),
-            (b'x', "0 path=b\n", "Malformed"),
-            (b'x', "path", "Malformed"),
         ] {
             let archive = with_header(typeflag, data.as_bytes());
             let err = read_archive(&mut archive.as_slice(), 1).unwrap_err();
             assert!(err.contains(message), "{data}: {err}");
+        }
+        // A damaged one does not cost the other members.
+        for data in ["99 path=b\n", "3 path=b\n", "0 path=b\n", "path"] {
+            let archive = with_header(b'x', data.as_bytes());
+            let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+            assert_eq!(members[0].name, "a", "{data}");
+            assert_eq!(
+                DAMAGE.take().unwrap(),
+                "Malformed extended header",
+                "{data}"
+            );
         }
     }
 
