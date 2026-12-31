@@ -891,7 +891,7 @@ struct FileMeta {
     mode: u64,
     uid: u64,
     gid: u64,
-    mtime: u64,
+    mtime: i64,
 }
 
 fn base_header(name: &str, meta: &FileMeta, size: u64, typeflag: u8, oldgnu: bool) -> [u8; BLOCK] {
@@ -901,7 +901,14 @@ fn base_header(name: &str, meta: &FileMeta, size: u64, typeflag: u8, oldgnu: boo
     write_octal(&mut block, 108, 8, meta.uid);
     write_octal(&mut block, 116, 8, meta.gid);
     write_octal(&mut block, 124, 12, size);
-    write_octal(&mut block, 136, 12, meta.mtime);
+    match u64::try_from(meta.mtime) {
+        Ok(mtime) => write_octal(&mut block, 136, 12, mtime),
+        // GNU tar stores a time before 1970 as a negative big-endian number.
+        Err(_) => {
+            block[136..140].fill(0xff);
+            block[140..148].copy_from_slice(&meta.mtime.to_be_bytes());
+        }
+    }
     block[156] = typeflag;
     if oldgnu {
         block[257..265].copy_from_slice(b"ustar  \0");
@@ -928,8 +935,40 @@ fn append_long_name(out: &mut Vec<u8>, name: &str, meta: &FileMeta) {
     pad_block(out, len);
 }
 
+/// Split off what must not be part of a member name, as in GNU tar: a leading
+/// "/" and everything up to the last "..". Such a name could lead out of the
+/// directory it is extracted to.
+fn split_unsafe_prefix(path: &str) -> (&str, &str) {
+    let mut end = 0;
+    let mut seen = 0;
+    for part in path.split_inclusive('/') {
+        seen += part.len();
+        if part.trim_end_matches('/') == ".." {
+            end = seen;
+        }
+    }
+    let rest = &path[end..];
+    end += rest.len() - rest.trim_start_matches('/').len();
+    path.split_at(end)
+}
+
+/// Say once per prefix what `stored_name` leaves out.
+fn report_removed_prefixes(files: &[String], program: &str) {
+    let mut seen = vec![""];
+    for file in files {
+        let (prefix, _) = split_unsafe_prefix(file);
+        if !seen.contains(&prefix) {
+            eprintln!("{program}: Removing leading `{prefix}' from member names");
+            seen.push(prefix);
+        }
+    }
+}
+
 fn stored_name(path: &str) -> String {
-    path.trim_start_matches("./").to_string()
+    match split_unsafe_prefix(path).1 {
+        "" => ".".to_string(),
+        name => name.to_string(),
+    }
 }
 
 /// Data areas of a sparse file, in whole blocks: a reader starts each area at a
@@ -1044,17 +1083,18 @@ fn open_logical_parent(path: &str) -> Result<(File, std::ffi::OsString, String),
             }
         }
     }
-    if comps.is_empty() {
+    if path.is_empty() {
         return Err(format!("{path}: empty path"));
     }
-    let last = comps.pop().unwrap_or_default();
+    // Only "." and "/" have no other component. They name the start directory.
+    let last = comps.pop().unwrap_or_else(|| ".".into());
     let start = if absolute {
         open_dir_path(Path::new("/"))?
     } else {
         open_dir_path(Path::new("."))?
     };
     let parent = descend_dirs(&start, &comps, false)?;
-    Ok((parent, last, stored_name(path)))
+    Ok((parent, last, path.to_string()))
 }
 
 fn part_parent() -> std::ffi::OsString {
@@ -1066,7 +1106,7 @@ fn metadata_from_open(file: &File, label: &str) -> Result<(FileMeta, fs::Metadat
         .metadata()
         .map_err(|e| format!("{label}: {}", io_message(&e)))?;
     use std::os::unix::fs::MetadataExt;
-    let mtime = meta.mtime().max(0) as u64;
+    let mtime = meta.mtime();
     Ok((
         FileMeta {
             mode: u64::from(meta.mode() & 0o7777),
@@ -1160,12 +1200,10 @@ fn append_collected(
     data: &[u8],
     sparse: bool,
 ) {
+    let name = stored_name(name);
+    let name = name.trim_end_matches('/');
     if directory {
-        let dir_name = if name.ends_with('/') {
-            name.to_string()
-        } else {
-            format!("{name}/")
-        };
+        let dir_name = format!("{name}/");
         append_regular(out, &dir_name, meta, &[], true);
         return;
     }
@@ -1224,6 +1262,7 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
             FILE_FAILED.set(true);
         }
     }
+    report_removed_prefixes(&req.files, name);
     finish_archive(&mut out);
     let write_result = if req.archive == "-" && io::stdout().is_terminal() {
         eprintln!("{name}: Refusing to write archive contents to terminal (missing -f option?)");
@@ -1771,7 +1810,7 @@ mod tests {
             "--delete".to_string(),
             "-f".to_string(),
             archive.to_string_lossy().into_owned(),
-            sparse.to_string_lossy().into_owned(),
+            stored_name(&sparse.to_string_lossy()),
         ])
         .unwrap();
         assert!(parsed.delete);
@@ -1833,6 +1872,54 @@ mod tests {
 
     fn open_dir_for_test(path: &Path) -> File {
         File::open(path).unwrap()
+    }
+
+    #[test]
+    fn stored_names_cannot_lead_out_of_the_destination() {
+        for (path, prefix, name) in [
+            ("a/b", "", "a/b"),
+            ("./a", "", "./a"),
+            ("/a", "/", "a"),
+            ("//a//b", "//", "a//b"),
+            ("../a", "../", "a"),
+            ("a/../../b", "a/../../", "b"),
+            ("..a/b..", "", "..a/b.."),
+            ("a/..", "a/..", "."),
+            ("/", "/", "."),
+        ] {
+            assert_eq!(split_unsafe_prefix(path).0, prefix, "{path}");
+            assert_eq!(stored_name(path), name, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_stored_without_a_slash_at_the_end() {
+        let dir = temp_dir();
+        fs::write(dir.join("a"), b"1").unwrap();
+        let archive = dir.join("a.tar");
+        let create = CreateDeleteRequest {
+            delete: false,
+            archive: archive.to_string_lossy().into_owned(),
+            sparse: false,
+            files: vec![format!("{}/a/", dir.display())],
+        };
+        assert_eq!(run_create(&create, "tar"), 0);
+        let members = scan_raw_members(&fs::read(&archive).unwrap()).unwrap();
+        assert!(members[0].name.ends_with("/a"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dates_before_1970_are_stored() {
+        let dir = temp_dir();
+        let file = File::create(dir.join("a")).unwrap();
+        let old = std::time::UNIX_EPOCH - std::time::Duration::from_secs(315_622_800);
+        file.set_modified(old).unwrap();
+        let (meta, _) = metadata_from_open(&file, "a").unwrap();
+        let block = base_header("a", &meta, 0, b'0', false);
+        let expected = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xed, 0x2f, 0xfa, 0x70];
+        assert_eq!(block[136..148], expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn make_long_tree(base: &Path) -> (String, Vec<u8>) {
