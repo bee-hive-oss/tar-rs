@@ -1245,6 +1245,8 @@ struct Creation<'a> {
     archive: Option<(u64, u64)>,
     /// First stored name of each file that has more than one.
     links: std::collections::HashMap<(u64, u64), String>,
+    /// Set when a file was written to while it was read.
+    changed: std::cell::Cell<bool>,
 }
 
 impl<'a> Creation<'a> {
@@ -1261,7 +1263,23 @@ impl<'a> Creation<'a> {
             program,
             archive: archive.ok().map(|meta| (meta.dev(), meta.ino())),
             links: std::collections::HashMap::new(),
+            changed: std::cell::Cell::new(false),
         }
+    }
+
+    /// The whole content of a file. `before` is what `metadata` said when it was opened.
+    fn read_file(&self, mut file: File, before: &fs::Metadata, name: &str) -> Result<Vec<u8>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut data = Vec::new();
+        let after = file
+            .read_to_end(&mut data)
+            .and_then(|_| file.metadata())
+            .map_err(|e| format!("{name}: {}", io_message(&e)))?;
+        if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+            eprintln!("{}: {name}: file changed as we read it", self.program);
+            self.changed.set(true);
+        }
+        Ok(data)
     }
 
     fn is_archive(&self, meta: &FileMeta, name: &str) -> bool {
@@ -1417,14 +1435,14 @@ fn collect_from_dir(
         }
         if md.is_dir() {
             out_dirs.push((child_logical.clone(), meta, true, Vec::new()));
-            collect_from_dir(creation, &opened, &child_logical, out_dirs)?;
+            if let Err(message) = collect_from_dir(creation, &opened, &child_logical, out_dirs) {
+                report_failed_file(&message);
+            }
         } else if md.is_file() {
-            let mut data = Vec::new();
-            let mut reader = opened;
-            reader
-                .read_to_end(&mut data)
-                .map_err(|e| format!("{child_logical}: {}", io_message(&e)))?;
-            out_dirs.push((child_logical, meta, false, data));
+            match creation.read_file(opened, &md, &child_logical) {
+                Ok(data) => out_dirs.push((child_logical, meta, false, data)),
+                Err(message) => report_failed_file(&message),
+            }
         }
     }
     Ok(())
@@ -1485,13 +1503,11 @@ fn append_operand(
     let mut items = Vec::new();
     if md.is_dir() {
         items.push((logical.clone(), meta, true, Vec::new()));
-        collect_from_dir(creation, &opened, &logical, &mut items)?;
+        if let Err(message) = collect_from_dir(creation, &opened, &logical, &mut items) {
+            report_failed_file(&message);
+        }
     } else if md.is_file() {
-        let mut data = Vec::new();
-        let mut reader = opened;
-        reader
-            .read_to_end(&mut data)
-            .map_err(|e| format!("{path}: {}", io_message(&e)))?;
+        let data = creation.read_file(opened, &md, path)?;
         items.push((logical, meta, false, data));
     } else {
         return Err(format!("{path}: not a regular file"));
@@ -1551,10 +1567,7 @@ fn create_archive(req: &CreateDeleteRequest, name: &str, verbose: bool) -> i32 {
     } else {
         fs::write(&req.archive, &out)
     };
-    if FILE_FAILED.replace(false) && write_result.is_ok() {
-        eprintln!("{name}: Exiting with failure status due to previous errors");
-        return 2;
-    }
+    let failed = FILE_FAILED.take();
     if let Err(e) = write_result {
         eprintln!("{name}: {}: {}", req.archive, io_message(&e));
         return 2;
@@ -1563,7 +1576,11 @@ fn create_archive(req: &CreateDeleteRequest, name: &str, verbose: bool) -> i32 {
         eprintln!("{name}: {msg}");
         return 2;
     }
-    0
+    if failed {
+        eprintln!("{name}: Exiting with failure status due to previous errors");
+        return 2;
+    }
+    i32::from(creation.changed.get())
 }
 
 /// Overwrite a file without emptying it first, as GNU tar does, so that a
@@ -2260,6 +2277,27 @@ mod tests {
         // The directory, "a" and "z", then "a" once more.
         assert_eq!(create(&["src", "missing", "src/link", "src/a"]), (2, 4));
         assert_eq!(create(&["src/a"]), (0, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_fails_or_changes_while_it_is_read_is_reported() {
+        let dir = temp_dir();
+        let path = dir.join("f");
+        let creation = Creation::new("tar", "none");
+        let writer = File::create(&path).unwrap();
+        let before = writer.metadata().unwrap();
+        assert!(creation.read_file(writer, &before, "f").unwrap_err().starts_with("f: "));
+
+        fs::write(&path, b"1").unwrap();
+        let open = || (File::open(&path).unwrap(), fs::metadata(&path).unwrap());
+        let (file, before) = open();
+        assert_eq!(creation.read_file(file, &before, "f").unwrap(), b"1");
+        assert!(!creation.changed.get());
+        // Another change time stands for a file that was written to.
+        let other = fs::metadata("/proc/self").unwrap();
+        assert_eq!(creation.read_file(open().0, &other, "f").unwrap(), b"1");
+        assert!(creation.changed.get());
         let _ = fs::remove_dir_all(&dir);
     }
 
