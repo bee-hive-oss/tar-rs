@@ -689,7 +689,7 @@ fn next_name(records: Vec<(String, String)>, global: bool) -> Result<Option<Stri
         match key.as_str() {
             "path" if !global => path = Some(value),
             "linkpath" if !global => {}
-            "path" | "linkpath" | "size" | "hdrcharset" | "SCHILY.realsize" => {
+            "path" | "linkpath" | "size" | "SCHILY.realsize" => {
                 return Err(unsupported_record(&key));
             }
             _ if key.starts_with("GNU.") => return Err(unsupported_record(&key)),
@@ -2117,6 +2117,7 @@ mod tests {
             (b'g', "17 comment=12345\n", "a"),
             (b'x', "13 mtime=1.5\n10 path=b\n", "b"),
             (b'x', "16 SCHILY.dev=3\n", "a"),
+            (b'x', "21 hdrcharset=BINARY\n", "a"),
             (b'x', "", "a"),
         ] {
             let archive = with_header(typeflag, data.as_bytes());
