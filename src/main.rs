@@ -84,6 +84,8 @@ fn main() {
 enum Mode {
     List,
     Extract,
+    /// Extract and print each name first (`-xv`).
+    ExtractVerbose,
 }
 
 #[derive(Debug)]
@@ -95,10 +97,75 @@ struct ArchiveRequest {
 
 fn run_archive_if_requested(args: &[String], name: &str) -> Option<i32> {
     if let Some(req) = parse_create_or_delete(args) {
-        return Some(run_create_or_delete(&req, name));
+        return Some(run_create_or_delete(&req, name, wants_verbose(args)));
     }
-    let req = parse_archive_args(args)?;
+    let mut req = parse_archive_args(args)?;
+    if req.mode == Mode::Extract && wants_verbose(args) {
+        req.mode = Mode::ExtractVerbose;
+    }
     Some(run_archive(&req, name, Path::new(".")))
+}
+
+/// True for `--verbose` or a `v` among short options. After an `f` comes the archive name.
+fn wants_verbose(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        arg == "--verbose"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().take_while(|c| *c != 'f').any(|c| c == 'v'))
+    })
+}
+
+/// True when the environment asks for UTF-8 output, checked in the POSIX order.
+fn locale_is_utf8() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .is_some_and(|value| {
+            let value = value.to_string_lossy().to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
+}
+
+/// A member name on one line, with the escapes of GNU tar.
+fn quote_name(name: &str, utf8: bool) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            _ if !c.is_control() && (utf8 || c.is_ascii()) => out.push(c),
+            _ => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("\\{byte:03o}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn print_name(mut out: impl Write, name: &str) -> Result<(), String> {
+    writeln!(out, "{}", quote_name(name, locale_is_utf8()))
+        .map_err(|e| format!("stdout: write error: {}", io_message(&e)))
+}
+
+/// Names are only quoted for the list. Extraction needs them unchanged.
+fn quoted_for_list(mode: Mode, mut members: Vec<Member>) -> Vec<Member> {
+    if mode == Mode::List {
+        let utf8 = locale_is_utf8();
+        for member in &mut members {
+            member.name = quote_name(&member.name, utf8);
+        }
+    }
+    members
 }
 
 fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
@@ -213,7 +280,7 @@ fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
             return 2;
         }
     };
-    match read_archive(&mut file, req.blocking_factor) {
+    match read_archive(&mut file, req.blocking_factor).map(|m| quoted_for_list(req.mode, m)) {
         Ok(members) => {
             for member in &members {
                 match req.mode {
@@ -223,7 +290,13 @@ fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
                             return 2;
                         }
                     }
-                    Mode::Extract => {
+                    Mode::Extract | Mode::ExtractVerbose => {
+                        if req.mode == Mode::ExtractVerbose
+                            && let Err(msg) = print_name(io::stdout(), &member.name)
+                        {
+                            eprintln!("{name}: {msg}");
+                            return 2;
+                        }
                         if let Err(msg) = extract_archive_member(dest, member) {
                             eprintln!("{name}: {msg}");
                             return 2;
@@ -871,9 +944,11 @@ fn parse_create_or_delete(args: &[String]) -> Option<CreateDeleteRequest> {
     })
 }
 
-fn run_create_or_delete(req: &CreateDeleteRequest, name: &str) -> i32 {
+fn run_create_or_delete(req: &CreateDeleteRequest, name: &str, verbose: bool) -> i32 {
     if req.delete {
         run_delete(req, name)
+    } else if verbose {
+        create_archive(req, name, true)
     } else {
         run_create(req, name)
     }
@@ -1371,6 +1446,23 @@ fn finish_archive(out: &mut Vec<u8>) {
 }
 
 fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
+    create_archive(req, name, false)
+}
+
+/// Print the names of all members of a new archive, on stderr when the archive
+/// itself goes to stdout.
+fn print_stored_names(archive: &[u8], to_stderr: bool) -> Result<(), String> {
+    for member in scan_raw_members(archive)? {
+        if to_stderr {
+            print_name(io::stderr(), &member.name)?;
+        } else {
+            print_name(io::stdout(), &member.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_archive(req: &CreateDeleteRequest, name: &str, verbose: bool) -> i32 {
     if req.files.is_empty() {
         eprintln!("{name}: Cowardly refusing to create an empty archive");
         eprintln!("{name}: Error is not recoverable: exiting now");
@@ -1401,6 +1493,10 @@ fn run_create(req: &CreateDeleteRequest, name: &str) -> i32 {
     }
     if let Err(e) = write_result {
         eprintln!("{name}: {}: {}", req.archive, io_message(&e));
+        return 2;
+    }
+    if verbose && let Err(msg) = print_stored_names(&out, req.archive == "-") {
+        eprintln!("{name}: {msg}");
         return 2;
     }
     0
@@ -1632,6 +1728,40 @@ mod tests {
         let body = help_text();
         assert!(body.contains("--create"));
         assert!(body.contains("bug-tar@gnu.org"));
+    }
+
+    #[test]
+    fn names_are_printed_on_one_line() {
+        assert_eq!(quote_name("a\nb\t\\c\u{1}\u{e4}", false), "a\\nb\\t\\\\c\\001\\303\\244");
+        assert_eq!(quote_name("\u{e4} b", true), "\u{e4} b");
+    }
+
+    #[test]
+    fn a_pipe_is_extracted_with_verbose_output_too() {
+        let dir = temp_dir();
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(&well_formed_2560()).unwrap();
+        drop(writer);
+        let req = ArchiveRequest {
+            mode: Mode::ExtractVerbose,
+            archive: format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&reader)),
+            blocking_factor: DEFAULT_BLOCKING_FACTOR,
+        };
+        assert_eq!(run_archive(&req, "tar", &dir), 0);
+        assert_eq!(fs::read(dir.join("hello.txt")).unwrap(), b"hello\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verbose_is_found_among_short_options() {
+        let wants = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            wants_verbose(&args)
+        };
+        assert!(wants("tar -xvf a.tar"));
+        assert!(wants("tar -c --verbose -f a.tar x"));
+        assert!(!wants("tar -xfv"));
+        assert!(!wants("tar -cf v.tar v"));
     }
 
     fn temp_dir() -> PathBuf {
