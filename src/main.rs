@@ -692,7 +692,7 @@ fn parse_header(block: &[u8]) -> Result<Header, String> {
         return Err("bad header checksum".to_string());
     }
     let full = header_name(block);
-    let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
+    let size = data_size(block)?;
     let typeflag = block.get(156).copied().unwrap_or(b'0');
     let directory = typeflag == b'5';
     Ok(Header {
@@ -1587,11 +1587,21 @@ fn checksum_ok(block: &[u8]) -> bool {
     stored == sum as usize
 }
 
+/// Bytes of data that follow a header. A hard link has none: some old programs
+/// store the size of the linked file there.
+fn data_size(block: &[u8]) -> Result<usize, String> {
+    if block.get(156) == Some(&b'1') {
+        return Ok(0);
+    }
+    parse_octal(block.get(124..136).unwrap_or(&[]))
+}
+
+/// The name in a header. Only a ustar header has a prefix field.
 fn header_name(block: &[u8]) -> String {
     let name = field_string(block.get(..100).unwrap_or(&[]));
     let magic = block.get(257..263).unwrap_or(&[]);
     let prefix = field_string(block.get(345..500).unwrap_or(&[]));
-    if prefix.is_empty() || magic == b"ustar " {
+    if prefix.is_empty() || magic != b"ustar\0" {
         name
     } else {
         format!("{prefix}/{name}")
@@ -1641,7 +1651,7 @@ fn scan_raw_members(data: &[u8]) -> Result<Vec<RawMember>, String> {
             group_start = Some(offset);
         }
         let typeflag = block.get(156).copied().unwrap_or(b'0');
-        let size = parse_octal(block.get(124..136).unwrap_or(&[]))?;
+        let size = data_size(block)?;
         let this_name = header_name(block);
         offset += BLOCK;
         if typeflag == b'L' || typeflag == b'K' {
@@ -2071,6 +2081,24 @@ mod tests {
         finish_checksum(&mut block);
         let err = read_archive(&mut block.as_slice(), 1).unwrap_err();
         assert!(err.contains("not UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn header_fields_without_a_meaning_are_ignored() {
+        // The size of a hard link and the prefix of a header without a magic.
+        let mut archive = header("link", 600, b'1').to_vec();
+        archive[157] = b'a';
+        finish_checksum(&mut archive);
+        let mut old = header("old", 0, b'0');
+        old[257..265].fill(0);
+        old[345] = b'p';
+        finish_checksum(&mut old);
+        archive.extend(old);
+        let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].link_target.as_deref(), Some("a"));
+        assert_eq!(members[1].name, "old");
+        assert_eq!(scan_raw_members(&archive).unwrap()[1].name, "old");
     }
 
     #[test]
