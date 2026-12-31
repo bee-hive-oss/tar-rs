@@ -187,6 +187,18 @@ fn quoted_for_list(mode: Mode, mut members: Vec<Member>) -> Vec<Member> {
     members
 }
 
+/// `None` for a second, different operation, which GNU tar refuses.
+fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Option<()> {
+    slot.replace(mode)
+        .is_none_or(|old| old == mode)
+        .then_some(())
+}
+
+/// `None` for a second archive. GNU tar takes more than one only with `-M`.
+fn set_archive(slot: &mut Option<String>, path: &str) -> Option<()> {
+    slot.replace(path.to_string()).is_none().then_some(())
+}
+
 fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
     let mut mode: Option<Mode> = None;
     let mut archive: Option<String> = None;
@@ -197,32 +209,32 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
     while i < args.len() {
         let arg = &args[i];
         if arg == "--list" || arg == "-t" {
-            mode = Some(Mode::List);
+            set_mode(&mut mode, Mode::List)?;
             saw_archive_op = true;
             i += 1;
             continue;
         }
         if arg == "--extract" || arg == "--get" || arg == "-x" {
-            mode = Some(Mode::Extract);
+            set_mode(&mut mode, Mode::Extract)?;
             saw_archive_op = true;
             i += 1;
             continue;
         }
         if arg == "--file" || arg == "-f" {
             i += 1;
-            archive = args.get(i).cloned();
+            set_archive(&mut archive, args.get(i)?)?;
             i += 1;
             continue;
         }
         if let Some(path) = arg.strip_prefix("--file=") {
-            archive = Some(path.to_string());
+            set_archive(&mut archive, path)?;
             i += 1;
             continue;
         }
         if let Some(path) = arg.strip_prefix("-f")
             && !path.is_empty()
         {
-            archive = Some(path.to_string());
+            set_archive(&mut archive, path)?;
             i += 1;
             continue;
         }
@@ -242,11 +254,11 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
             while let Some(c) = chars.next() {
                 match c {
                     't' => {
-                        local_mode = Some(Mode::List);
+                        set_mode(&mut local_mode, Mode::List)?;
                         saw_archive_op = true;
                     }
                     'x' => {
-                        local_mode = Some(Mode::Extract);
+                        set_mode(&mut local_mode, Mode::Extract)?;
                         saw_archive_op = true;
                     }
                     'v' => verbose = true,
@@ -255,9 +267,9 @@ fn parse_archive_args(args: &[String]) -> Option<ArchiveRequest> {
                         let rest: String = chars.collect();
                         if rest.is_empty() {
                             i += 1;
-                            local_archive = args.get(i).cloned();
+                            set_archive(&mut local_archive, args.get(i)?)?;
                         } else {
-                            local_archive = Some(rest);
+                            set_archive(&mut local_archive, &rest)?;
                         }
                         break;
                     }
@@ -951,19 +963,19 @@ fn parse_create_or_delete(args: &[String]) -> Option<CreateDeleteRequest> {
         }
         if arg == "--file" || arg == "-f" {
             i += 1;
-            archive = Some(args.get(i)?.clone());
+            set_archive(&mut archive, args.get(i)?)?;
             i += 1;
             continue;
         }
         if let Some(path) = arg.strip_prefix("--file=") {
-            archive = Some(path.to_string());
+            set_archive(&mut archive, path)?;
             i += 1;
             continue;
         }
         if let Some(path) = arg.strip_prefix("-f")
             && !path.is_empty()
         {
-            archive = Some(path.to_string());
+            set_archive(&mut archive, path)?;
             i += 1;
             continue;
         }
@@ -989,9 +1001,9 @@ fn parse_create_or_delete(args: &[String]) -> Option<CreateDeleteRequest> {
                         let rest: String = chars.collect();
                         if rest.is_empty() {
                             i += 1;
-                            local_archive = Some(args.get(i)?.clone());
+                            set_archive(&mut local_archive, args.get(i)?)?;
                         } else {
-                            local_archive = Some(rest);
+                            set_archive(&mut local_archive, &rest)?;
                         }
                         break;
                     }
@@ -2223,6 +2235,10 @@ mod tests {
         for line in [
             "tar -t member -f a.tar",
             "tar -x a.tar",
+            "tar -t -x -f a.tar",
+            "tar -xtf a.tar",
+            "tar -tf a.tar -f b.tar",
+            "tar -t --file=a.tar -fb.tar",
             "tar -tvf a.tar",
             "tar -tf a.tar --blocking-factor=abc",
             "tar -tf a.tar --blocking-factor=0",
@@ -2230,6 +2246,11 @@ mod tests {
         ] {
             assert!(parse(line).is_none(), "{line}");
         }
+        assert_eq!(parse("tar -x -xf a.tar").unwrap().mode, Mode::Extract);
+        let two: Vec<String> = ["tar", "-cf", "a.tar", "-f", "b.tar", "x"]
+            .map(String::from)
+            .into();
+        assert!(parse_create_or_delete(&two).is_none());
     }
 
     #[test]
