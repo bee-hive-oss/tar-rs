@@ -299,7 +299,9 @@ fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
             return 2;
         }
     };
-    let members = read_archive(&mut file, req.blocking_factor).map(without_replaced_names);
+    let keep_data = req.mode != Mode::List;
+    let members =
+        read_members(&mut file, req.blocking_factor, keep_data).map(without_replaced_names);
     match members.map(|m| quoted_for_list(req.mode, m)) {
         Ok(members) => {
             for member in &members {
@@ -355,18 +357,25 @@ struct Member {
 }
 
 thread_local! {
-    /// What is wrong with an archive that `read_archive` could read in part.
+    /// What is wrong with an archive that `read_members` could read in part.
     static DAMAGE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Read an archive in records of blocking_factor * 512 bytes.
+///
+/// Without `keep_data` the members come without their content, which a list
+/// does not need.
 ///
 /// A damaged archive still gives its intact members, and `DAMAGE` is set.
 ///
 /// A read that returns fewer bytes than the record size is clipped to the
 /// bytes actually received. Header views are 512-byte slices taken from that
 /// clipped prefix, so no index is formed past the bytes read.
-fn read_archive(reader: &mut dyn Read, blocking_factor: usize) -> Result<Vec<Member>, String> {
+fn read_members(
+    reader: &mut dyn Read,
+    blocking_factor: usize,
+    keep_data: bool,
+) -> Result<Vec<Member>, String> {
     let factor = blocking_factor.max(1);
     let record_size = BLOCK
         .checked_mul(factor)
@@ -406,6 +415,7 @@ fn read_archive(reader: &mut dyn Read, blocking_factor: usize) -> Result<Vec<Mem
             }
             step_block(
                 block,
+                keep_data,
                 &mut state,
                 &mut members,
                 &mut saw_end,
@@ -490,6 +500,7 @@ enum ReadState {
 
 fn step_block(
     block: &[u8],
+    keep_data: bool,
     state: &mut ReadState,
     members: &mut Vec<Member>,
     saw_end: &mut bool,
@@ -562,7 +573,9 @@ fn step_block(
             let piece = block
                 .get(..take)
                 .ok_or_else(|| "archive block is shorter than expected".to_string())?;
-            data.extend_from_slice(piece);
+            if keep_data {
+                data.extend_from_slice(piece);
+            }
             *remaining -= take;
             if *remaining == 0 {
                 data.truncate(*size);
@@ -1268,7 +1281,12 @@ impl<'a> Creation<'a> {
     }
 
     /// The whole content of a file. `before` is what `metadata` said when it was opened.
-    fn read_file(&self, mut file: File, before: &fs::Metadata, name: &str) -> Result<Vec<u8>, String> {
+    fn read_file(
+        &self,
+        mut file: File,
+        before: &fs::Metadata,
+        name: &str,
+    ) -> Result<Vec<u8>, String> {
         use std::os::unix::fs::MetadataExt;
         let mut data = Vec::new();
         let after = file
@@ -1925,6 +1943,21 @@ mod tests {
         archive.extend(std::iter::repeat_n(0u8, pad));
     }
 
+    fn read_archive(reader: &mut dyn Read, blocking_factor: usize) -> Result<Vec<Member>, String> {
+        read_members(reader, blocking_factor, true)
+    }
+
+    #[test]
+    fn a_list_does_not_keep_the_data() {
+        let mut archive = Vec::new();
+        append_member(&mut archive, "a", &[b'x'; 600]);
+        append_member(&mut archive, "b", b"1");
+        let members = read_members(&mut archive.as_slice(), 1, false).unwrap();
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(members.iter().all(|m| m.data.capacity() == 0));
+    }
+
     fn well_formed_2560() -> Vec<u8> {
         let mut archive = Vec::new();
         append_member(&mut archive, "hello.txt", b"hello\n");
@@ -2094,7 +2127,10 @@ mod tests {
             append_member(&mut archive, &name[..100], data.as_bytes());
             let members = read_archive(&mut archive.as_slice(), 1).unwrap();
             assert_eq!(members.len(), 1);
-            assert_eq!((members[0].name.as_str(), members[0].directory), (name.as_str(), false));
+            assert_eq!(
+                (members[0].name.as_str(), members[0].directory),
+                (name.as_str(), false)
+            );
             assert_eq!(members[0].data, data.as_bytes());
         }
     }
@@ -2287,7 +2323,12 @@ mod tests {
         let creation = Creation::new("tar", "none");
         let writer = File::create(&path).unwrap();
         let before = writer.metadata().unwrap();
-        assert!(creation.read_file(writer, &before, "f").unwrap_err().starts_with("f: "));
+        assert!(
+            creation
+                .read_file(writer, &before, "f")
+                .unwrap_err()
+                .starts_with("f: ")
+        );
 
         fs::write(&path, b"1").unwrap();
         let open = || (File::open(&path).unwrap(), fs::metadata(&path).unwrap());
@@ -2416,15 +2457,21 @@ mod tests {
         let mut archive = Vec::new();
         for (record, name) in [
             (format!("160 path={long}\n"), &long[..100]),
-            ("24 GNU.sparse.name=hole\n".to_string(), "GNUSparseFile.1/hole"),
+            (
+                "24 GNU.sparse.name=hole\n".to_string(),
+                "GNUSparseFile.1/hole",
+            ),
         ] {
             archive.extend(header("PaxHeaders/x", record.len(), b'x'));
             archive.extend(record.as_bytes());
             pad_block(&mut archive, record.len());
             append_member(&mut archive, name, b"text");
         }
-        let names: Vec<String> =
-            scan_raw_members(&archive).unwrap().into_iter().map(|m| m.name).collect();
+        let names: Vec<String> = scan_raw_members(&archive)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
         assert_eq!(names, [long.as_str(), "hole"]);
 
         let archive = with_header(b'x', b"10 size=5\n");
