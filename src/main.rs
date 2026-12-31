@@ -66,6 +66,9 @@ fn main() {
     if let Some(code) = run_archive_if_requested(&args, name) {
         if let Some(damage) = DAMAGE.take() {
             eprintln!("{name}: {damage}");
+            FILE_FAILED.set(true);
+        }
+        if FILE_FAILED.take() {
             eprintln!("{name}: Exiting with failure status due to previous errors");
             std::process::exit(2);
         }
@@ -155,6 +158,22 @@ fn quote_name(name: &str, utf8: bool) -> String {
 fn print_name(mut out: impl Write, name: &str) -> Result<(), String> {
     writeln!(out, "{}", quote_name(name, locale_is_utf8()))
         .map_err(|e| format!("stdout: write error: {}", io_message(&e)))
+}
+
+/// shortcut: names are kept as text, so other bytes were replaced on the way
+/// here. Leave such a member out instead of using a different name.
+fn without_replaced_names(mut members: Vec<Member>) -> Vec<Member> {
+    members.retain(|member| {
+        let replaced = member.name.contains(char::REPLACEMENT_CHARACTER);
+        if replaced {
+            report_failed_file(&format!(
+                "{}: names that are not UTF-8 are not supported yet",
+                member.name
+            ));
+        }
+        !replaced
+    });
+    members
 }
 
 /// Names are only quoted for the list. Extraction needs them unchanged.
@@ -280,7 +299,8 @@ fn run_archive(req: &ArchiveRequest, name: &str, dest: &Path) -> i32 {
             return 2;
         }
     };
-    match read_archive(&mut file, req.blocking_factor).map(|m| quoted_for_list(req.mode, m)) {
+    let members = read_archive(&mut file, req.blocking_factor).map(without_replaced_names);
+    match members.map(|m| quoted_for_list(req.mode, m)) {
         Ok(members) => {
             for member in &members {
                 match req.mode {
@@ -500,11 +520,6 @@ fn step_block(
                 return Ok(());
             }
             let name = pending_name.take().unwrap_or(header.name);
-            // shortcut: names are kept as text, so other bytes were replaced on
-            // the way here. Stop instead of using a different name.
-            if name.contains(char::REPLACEMENT_CHARACTER) {
-                return Err(format!("{name}: names that are not UTF-8 are not supported yet"));
-            }
             // The header holds only the first 100 bytes of a long name. A slash at the
             // end of those may be one in the middle.
             header.directory |= name.ends_with('/');
@@ -2079,8 +2094,13 @@ mod tests {
 
         block[0] = 0xff;
         finish_checksum(&mut block);
-        let err = read_archive(&mut block.as_slice(), 1).unwrap_err();
-        assert!(err.contains("not UTF-8"), "{err}");
+        let mut archive = block.to_vec();
+        append_member(&mut archive, "other", b"1");
+        let members = read_archive(&mut archive.as_slice(), 1).unwrap();
+        let members = without_replaced_names(members);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "other");
+        assert!(FILE_FAILED.take());
     }
 
     #[test]
