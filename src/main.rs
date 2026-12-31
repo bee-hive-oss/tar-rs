@@ -1661,9 +1661,10 @@ fn scan_raw_members(data: &[u8]) -> Result<Vec<RawMember>, String> {
 }
 
 /// True for the member itself and, as in GNU tar, for everything below it.
+/// `d` and `./d` are different names, as in GNU tar.
 fn names_match(member: &str, wanted: &str) -> bool {
-    let a = member.trim_end_matches('/').trim_start_matches("./");
-    let b = wanted.trim_end_matches('/').trim_start_matches("./");
+    let a = member.trim_end_matches('/');
+    let b = wanted.trim_end_matches('/');
     // "" and "/" name no member. They must not match every absolute name.
     !b.is_empty()
         && a.strip_prefix(b)
@@ -2269,6 +2270,8 @@ mod tests {
         let names: Vec<_> = members.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["dd"]);
         assert!(!names_match("/abs/f", "/") && !names_match("/abs/f", ""));
+        assert!(!names_match("./d/f", "d") && !names_match("f", "./f"));
+        assert!(names_match("./d/f", "./d/") && names_match("./d/f", "."));
         let _ = fs::remove_dir_all(&dir);
     }
 
