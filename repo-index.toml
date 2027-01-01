@@ -14,7 +14,7 @@ reference = "/usr/local/bin/tar"
 tool = "tar (GNU tar) 1.35"
 
 [github_ci.counts]
-GNU_SELFCHECK = { total = 192, min = 15 }
+GNU_SELFCHECK = { total = 244, min = 15 }
 GNU_TESTSUITE = { total = 244, min = 0 }
 
 [site]

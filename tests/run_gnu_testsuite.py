@@ -4,6 +4,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,13 +14,6 @@ from pathlib import Path
 def say(status, name, detail=""):
     extra = f" {detail}" if detail else ""
     print(f"{status} {name}{extra}")
-
-
-def slug(text):
-    text = text.strip()
-    text = re.sub(r"\s+", "-", text)
-    text = re.sub(r"[^A-Za-z0-9._+-]+", "-", text)
-    return text.strip("-") or "unnamed"
 
 
 def parse_tests_var(am_text, var="TESTS"):
@@ -70,7 +64,7 @@ def maybe_link_helpers(bindir: str, helpers: Path, skip_names):
 def overlay_srcdir(suite: Path, work: Path):
     """Copy srcdir with a patched init.sh so the gnulib shell probe uses
     /bin/grep, not the candidate grep (which would skip every test)."""
-    srcdir = work / "srcdir"
+    srcdir = work / "tests"
     srcdir.mkdir()
     for p in suite.iterdir():
         dest = srcdir / p.name
@@ -89,64 +83,97 @@ def overlay_srcdir(suite: Path, work: Path):
     return srcdir
 
 
-def compile_genfile(suite: Path, bindir: str):
-    src = suite / "genfile.c"
-    if not src.exists():
-        return
-    dest = Path(bindir) / "genfile"
-    extra = []
-    argcv = suite / "argcv.c"
-    if argcv.exists():
-        extra.append(str(argcv))
-    cc = shutil.which("gcc") or shutil.which("cc")
-    if not cc:
-        return
-    p = subprocess.run(
-        [cc, "-O2", "-o", str(dest), str(src), *extra],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=60,
-    )
-    if p.returncode != 0:
-        # Retry without argcv; some trees already include it.
-        p2 = subprocess.run(
-            [cc, "-O2", "-o", str(dest), str(src)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=60,
-        )
-        if p2.returncode != 0:
-            return
+# C programs that the suites build for themselves, and their extra sources.
+HELPERS = {
+    "genfile": ["argcv.c"],
+    "ckmtime": [],
+    "checkseekhole": [],
+    "get-mb-cur-max": [],
+    "test-mbrtowc": [],
+}
+# Their gnulib headers. gnulib_compat.h stands in for all of them.
+GNULIB_HEADERS = (
+    "argmatch.h c-ctype.h config.h parse-datetime.h progname.h stat-time.h system.h timespec.h"
+).split()
 
 
-def run_cmd(cmd, cwd, env, timeout=60):
+def compile_helpers(suite: Path, bindir: str):
+    compat = Path(__file__).resolve().parent / "gnulib_compat.h"
+    with tempfile.TemporaryDirectory(prefix="gnu-suite-inc.") as inc:
+        for header in GNULIB_HEADERS:
+            (Path(inc) / header).touch()
+        for name, extra in HELPERS.items():
+            if not (suite / f"{name}.c").exists():
+                continue
+            rc, out = run_cmd(
+                ["cc", "-O2", "-w", "-D_GNU_SOURCE", "-I", inc, "-I", str(suite),
+                 "-include", str(compat), "-o", str(Path(bindir) / name),
+                 str(suite / f"{name}.c"), *(str(suite / x) for x in extra)],
+                cwd=inc,
+                env=os.environ.copy(),
+            )
+            if rc != 0:
+                print(f"run_gnu_testsuite: {name} did not build, tests that need it fail:\n{out}", file=sys.stderr)
+
+
+def upstream_version(suite: Path):
+    """The version whose tests are vendored, from ORIGIN.md."""
+    m = re.search(r"^- Version: (\S+)", (suite.parent.parent / "ORIGIN.md").read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else ""
+
+
+def script_cmd(script: Path, suite: Path):
+    """Run a test script the way the upstream automake harness does."""
+    if script.suffix == ".pl":
+        return ["perl", "-w", f"-I{suite}", "-MCuSkip", "-MCoreutils", f"-MCuTmpdir qw({script.name})", str(script)]
+    if os.access(script, os.X_OK) or script.read_bytes()[:2] == b"#!":
+        return [str(script)]
+    return ["bash", str(script)]
+
+
+def run_bytes(cmd, cwd, env, timeout=60):
+    """Exit status and merged output. Nothing the command started outlives it."""
     try:
-        p = subprocess.run(
+        p = subprocess.Popen(
             cmd,
             cwd=cwd,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=timeout,
+            start_new_session=True,
         )
-        return p.returncode, p.stdout.decode("utf-8", "replace")
-    except subprocess.TimeoutExpired:
-        return 124, "timeout"
-    except FileNotFoundError as e:
-        return 127, str(e)
+    except OSError as e:
+        return 127, str(e).encode()
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        rc = p.returncode
+    except subprocess.TimeoutExpired as e:
+        rc, out = 124, e.stdout or b""
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+        p.stdout.close()
+    return rc, out
+
+
+def run_cmd(cmd, cwd, env, timeout=60):
+    rc, out = run_bytes(cmd, cwd, env, timeout)
+    return rc, out.decode("utf-8", "replace")
 
 
 def kind_shell_scripts(suite: Path, cand: Path, bin_name: str):
     """sed-style: scripts live in testsuite/ and source testsuite/init.sh
     from the package root, with the binary at ./sed/sed on PATH."""
-    tests = sorted(
-        p for p in suite.glob("*.sh") if p.name not in {"init.sh"} and p.is_file()
-    )
+    # bsd.sh is not a test of its own: bsd-wrapper.sh runs it and checks the result.
+    tests = sorted(p for p in suite.iterdir() if p.suffix in {".sh", ".pl"} and p.name not in {"init.sh", "bsd.sh"})
     work = Path(tempfile.mkdtemp(prefix="gnu-suite-work."))
     env, bindir = bindir_env(cand, bin_name)
     passed = 0
     try:
-        bindir_path = Path(bindir)
         # Official sed PATH is abs_top_builddir/sed, so the binary is sed/sed.
         tool_dir = work / bin_name
         tool_dir.mkdir()
@@ -156,6 +183,8 @@ def kind_shell_scripts(suite: Path, cand: Path, bin_name: str):
         except OSError:
             shutil.copy2(cand, dest)
             dest.chmod(dest.stat().st_mode | 0o111)
+        compile_helpers(suite, bindir)
+        os.symlink(suite / "init.cfg", work / "init.cfg")
         testsuite_link = work / "testsuite"
         try:
             testsuite_link.symlink_to(suite)
@@ -168,12 +197,13 @@ def kind_shell_scripts(suite: Path, cand: Path, bin_name: str):
         env["abs_top_srcdir"] = str(work)
         env["abs_srcdir"] = str(work)
         env["built_programs"] = bin_name
+        env["VERSION"] = upstream_version(suite)
+        env["AWK"] = "awk"
+        env["PERL"] = "perl"
         env["LC_ALL"] = "C"
         for t in tests:
-            cmd = ["bash", str(testsuite_link / t.name)]
-            # bsd.sh defaults to ../sed/sed if argv1 is omitted; pass the candidate.
-            if t.name == "bsd.sh":
-                cmd.append(str(cand))
+            script = testsuite_link / t.name
+            cmd = script_cmd(script, suite) if t.suffix == ".pl" else ["bash", str(script)]
             rc, out = run_cmd(cmd, cwd=work, env=env, timeout=60)
             if rc == 0:
                 say("PASS", t.name)
@@ -232,22 +262,22 @@ def kind_shell_tests_var(suite: Path, cand: Path, bin_name: str):
             env["built_programs"] = "gzip gunzip gzexe zcat zcmp zdiff zegrep zfgrep zforce zgrep znew"
             env["abs_top_builddir"] = str(work)
         srcdir = overlay_srcdir(suite, work)
+        compile_helpers(suite, bindir)
         env["srcdir"] = str(srcdir)
         env["abs_srcdir"] = str(srcdir)
-        env["top_srcdir"] = str(suite.parent)
-        env["abs_top_srcdir"] = str(suite.parent)
+        env["top_srcdir"] = str(work)
+        env["abs_top_srcdir"] = str(work)
+        env["VERSION"] = upstream_version(suite)
+        env["AWK"] = "awk"
+        env["PERL"] = "perl"
         env["LC_ALL"] = "C"
         for name in names:
             script = srcdir / name
             if not script.exists():
                 say("FAIL", name, "missing")
                 continue
-            text_head = script.read_bytes()[:80]
-            if os.access(script, os.X_OK) or text_head.startswith(b"#!"):
-                cmd = [str(script)]
-            else:
-                cmd = ["bash", str(script)]
-            rc, out = run_cmd(cmd, cwd=work, env=env, timeout=60)
+            # The tests put ".." in front of PATH, so they have to run in tests/.
+            rc, out = run_cmd(script_cmd(script, srcdir), cwd=srcdir, env=env, timeout=60)
             if rc == 0:
                 say("PASS", name)
                 passed += 1
@@ -267,98 +297,48 @@ def kind_m4_checks(suite: Path, cand: Path, bin_name: str):
     cases = sorted(p.name for p in suite.iterdir() if re.match(r"\d", p.name))
     if (suite / "stackovf.test").exists():
         cases.append("stackovf.test")
-    total = len(cases)
     passed = 0
+    work = Path(tempfile.mkdtemp(prefix="m4-checks."))
     try:
-        if not check.exists():
-            say("FAIL", "check-them", "missing")
-            return 0, total
-        examples = suite / "examples"
-        inc = str(examples if examples.is_dir() else suite)
-        files = [str(suite / name) for name in cases]
-        work = Path(tempfile.mkdtemp(prefix="m4-checks."))
-        try:
-            rc, out = run_cmd(
-                ["sh", str(check), "-I", inc, "-m", str(cand), *files],
-                cwd=work,
-                env=env,
-                timeout=180,
-            )
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-        # "Failed checks were:" then a line of "file:status" tokens.
-        failed = set()
-        skip = set()
-        m = re.search(r"Failed checks were:\n\s*(.*)", out)
-        if m:
-            for tok in m.group(1).split():
-                failed.add(Path(tok.split(":")[0]).name)
-        m = re.search(r"Skipped checks were:\n\s*(.*)", out)
-        if m:
-            for tok in m.group(1).split():
-                skip.add(Path(tok.split(":")[0]).name)
-        if "All checks successful" in out and rc == 0 and not failed:
-            for name in cases:
-                say("PASS", name)
-            return total, total
-        # If check-them did not even start the cases, do not treat that as a pass.
-        if "Checking " not in out and "All checks successful" in out and not files:
-            for name in cases:
-                say("FAIL", name, "not-run")
-            return 0, total
+        # check-them finds m4 on PATH, as upstream does: with a path, GNU m4 prints
+        # that path in --help but not in its messages, and 48 tests fail.
+        # One run per case, so that a hang costs one test and not all of them.
         for name in cases:
-            if name in failed:
-                say("FAIL", name)
-            elif name in skip:
+            cmd = ["sh", str(check), "-I", str(suite / "examples"), str(suite / name)]
+            rc, out = run_cmd(cmd, cwd=work, env=env)
+            if "Skipped checks were:" in out:
                 say("SKIP", name)
-            elif "Checking " in out or failed or rc != 0:
-                if name in skip:
-                    say("SKIP", name)
-                elif rc == 0 and not failed:
-                    say("PASS", name)
-                    passed += 1
-                else:
-                    # Names not listed as failed are passes, if the harness ran.
-                    if "Checking " in out:
-                        say("PASS", name)
-                        passed += 1
-                    else:
-                        say("FAIL", name)
+            elif rc == 0 and "All checks successful" in out:
+                say("PASS", name)
+                passed += 1
             else:
                 say("FAIL", name)
-        # Recompute passed from the loop above if mixed.
-        # The loop already increments `passed` on PASS; recount to be safe.
-        return passed, total
+        return passed, len(cases)
     finally:
+        shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(bindir, ignore_errors=True)
 
 
 def kind_bc(suite: Path, cand: Path, bin_name: str):
-    tests = sorted(
-        p
-        for p in suite.iterdir()
-        if p.is_file() and p.name not in {"timetest"} and not p.name.startswith(".")
-    )
+    """The bc scripts carry no expected output and exit 0 whatever they print,
+    so each one is compared with GNU bc, the binary that check.sh pins."""
+    ref = os.environ.get("GNU_REFERENCE", f"/usr/local/bin/{bin_name}")
+    if not os.access(ref, os.X_OK):
+        print(f"run_gnu_testsuite: no GNU bc at {ref} to compare with, set GNU_REFERENCE", file=sys.stderr)
+    tests = sorted(p for p in suite.iterdir() if p.is_file() and p.name != "timetest" and not p.name.startswith("."))
     env, bindir = bindir_env(cand, bin_name)
     passed = 0
     try:
-        countable = []
         for t in tests:
-            # signum is a bc program (Signum paper cases), not a helper.
-            if t.suffix in {".b", ".bc"} or t.name == "signum":
-                countable.append(t)
-                rc, out = run_cmd([str(cand), str(t)], cwd=suite, env=env, timeout=30)
-            else:
-                countable.append(t)
-                rc, out = run_cmd(["sh", str(t)], cwd=suite, env=env, timeout=30)
-            if rc == 0:
+            # -l as in the upstream timetest script. Without it exp.b, ln.b and others test nothing.
+            want = run_bytes([ref, "-l", str(t)], cwd=suite, env=env)
+            got = run_bytes([str(cand), "-l", str(t)], cwd=suite, env=env)
+            if want[0] == 0 and got == want:
                 say("PASS", t.name)
                 passed += 1
-            elif rc == 77:
-                say("SKIP", t.name)
             else:
                 say("FAIL", t.name)
-        return passed, len(countable)
+        return passed, len(tests)
     finally:
         shutil.rmtree(bindir, ignore_errors=True)
 
@@ -452,11 +432,10 @@ def kind_gawk(suite: Path, cand: Path, bin_name: str):
 def kind_autotest(suite: Path, cand: Path, bin_name: str):
     script = suite / "testsuite"
     env, bindir = bindir_env(cand, bin_name)
-    compile_genfile(suite, bindir)
+    compile_helpers(suite, bindir)
     env["AUTOTEST_PATH"] = bindir
     env["PATH"] = bindir + ":" + env.get("PATH", "")
     passed = 0
-    total = 0
     work = Path(tempfile.mkdtemp(prefix="autotest."))
     try:
         if not script.exists():
@@ -469,8 +448,12 @@ def kind_autotest(suite: Path, cand: Path, bin_name: str):
             lm = re.match(r"^\s*(\d+):\s+([^:]+\.at):\d+\s+(.*)$", ln)
             if lm:
                 num_names[lm.group(1)] = Path(lm.group(2)).stem
-        atlocal = work / "atlocal"
-        atlocal.write_text(f'PATH={bindir}:$PATH\nexport PATH\n')
+        # The upstream atlocal defines XFAILFILE and shell functions that the tests use.
+        dirs = {"abs_builddir": bindir, "abs_top_builddir": work, "abs_top_srcdir": work}
+        atlocal = (suite / "atlocal.in").read_text(encoding="utf-8")
+        atlocal = re.sub(r"@(abs_\w+)@", lambda m: str(dirs[m.group(1)]), atlocal)
+        head = "".join(f"{k}={v}\n" for k, v in dirs.items()) + f"srcdir={suite}\ntop_srcdir={suite}\n"
+        (work / "atlocal").write_text(head + atlocal, encoding="utf-8")
         rc, out = run_cmd(
             ["sh", str(script), f"--directory={work}"],
             cwd=work,
@@ -481,37 +464,16 @@ def kind_autotest(suite: Path, cand: Path, bin_name: str):
         # "  2: basic functionality: copyin/copyout             FAILED (inout.at:32)"
         # " 15: CVE-2019-14866 (tar header size overflow)       skipped (CVE-2019-14866.at:18)"
         line_re = re.compile(
-            r"^\s*(\d+):\s+(.*?)\s+(ok|FAILED|skipped|expected failure)\b",
+            r"^\s*(\d+):\s+.*?\s+(ok|FAILED|skipped|expected failure|UNEXPECTED PASS)\b",
             re.I,
         )
-        for line in out.splitlines():
-            m = line_re.match(line)
-            if not m:
-                continue
-            num, title, st = m.group(1), m.group(2), m.group(3).lower()
-            at = re.search(r"\(([^()/]+\.at):\d+\)\s*$", line)
-            name = Path(at.group(1)).stem if at else num_names.get(num) or slug(title)
-            total += 1
-            if st == "ok":
-                say("PASS", name)
-                passed += 1
-            elif st == "skipped":
-                say("SKIP", name)
-            elif st == "expected failure":
-                say("XFAIL", name)
-            else:
-                say("FAIL", name)
-        if total == 0:
-            setups = 0
-            for p in suite.glob("*.at"):
-                setups += len(re.findall(r"AT_SETUP\(", p.read_text(encoding="utf-8", errors="replace")))
-            total = setups or 1
-            if rc == 0:
-                say("PASS", "testsuite")
-                return 1, total
-            say("FAIL", "testsuite", "no per-test parse")
-            return 0, total
-        return passed, total
+        results = {m.group(1): m.group(2).lower() for m in map(line_re.match, out.splitlines()) if m}
+        labels = {"ok": "PASS", "skipped": "SKIP", "expected failure": "XFAIL", "unexpected pass": "XPASS"}
+        # Every listed test counts, also one that a hang or an abort kept from running.
+        for num, name in num_names.items():
+            say(labels.get(results.get(num), "FAIL"), name, "" if num in results else "not run")
+            passed += results.get(num) == "ok"
+        return passed, len(num_names)
     finally:
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(bindir, ignore_errors=True)
@@ -607,9 +569,6 @@ def kind_make_perl(suite: Path, cand: Path, bin_name: str):
             total = max(passed, 1)
         return passed, total
     finally:
-        # Save last make output for debugging when parsing is empty.
-        if passed == 0 and os.environ.get("MAKE_SUITE_DEBUG"):
-            Path("/tmp/new-ports-recon/verify/make-raw.txt").write_text(out)
         shutil.rmtree(work, ignore_errors=True)
         shutil.rmtree(bindir, ignore_errors=True)
 
@@ -632,6 +591,8 @@ def main():
     ap.add_argument("--kind", required=True)
     ap.add_argument("--bin-name", required=True)
     ns = ap.parse_args()
+    # Leave through the "finally" blocks, so that "timeout" also stops the running test.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     fn = KINDS.get(ns.kind)
     if not fn:
         print(f"unknown suite kind: {ns.kind}", file=sys.stderr)
